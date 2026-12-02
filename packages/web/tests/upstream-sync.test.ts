@@ -990,3 +990,76 @@ describe("classifier tick (owner policy 2026-11-11, issue 根因归类)", () => 
     }
   });
 });
+
+describe("stage isolation regression (2026-12-01 blind-hour incident)", () => {
+  // 90 minutes of comments sat un-imported because one slow upstream request
+  // timed out mid-cycle and the comment stage never ran. Every stage must now
+  // fail independently, record itself in failedStages, and persist the cursors
+  // of the stages that DID succeed.
+  test("probe-stage failure does not skip the comment stage; cursors persist per stage", async () => {
+    const { sync } = await setup();
+    issuePages = [[giteaIssue(1)]];
+    issueComments = { 1: [] };
+    repoComments = [];
+    mockFetch();
+    await makeSyncer(sync).pollOnce();
+    await settle();
+    hookCalls = [];
+
+    const ts = freshTs();
+    repoComments = [giteaComment(321, 1, { created_at: ts, updated_at: ts })];
+    issuePages = [[giteaIssue(1, { updated_at: ts })]];
+    const syncer = makeSyncer((await getUpstreamSync(projectId))!);
+    (syncer as any).runProbeStages = async () => {
+      throw new Error("simulated: The operation timed out.");
+    };
+    const r = await syncer.pollOnce();
+    await settle();
+
+    expect(r.failedStages).toEqual(["probes: simulated: The operation timed out."]);
+    // the comment still landed and its webhook still fired
+    expect(r.commentsImported).toBe(1);
+    expect(await getCommentByUpstreamId(321)).toBeTruthy();
+    expect(hookCalls.some((c) => c.body?.action === "created")).toBe(true);
+    // BOTH cursors persisted despite the partial cycle
+    const after = await getUpstreamSync(projectId);
+    expect(after?.comment_cursor).toBe(ts);
+    expect(after?.issue_cursor).toBe(ts);
+    expect(after?.last_error).toContain("probes");
+
+    // next healthy poll clears last_error
+    issuePages = [[giteaIssue(1, { updated_at: "2020-01-01T00:00:00Z" })]];
+    repoComments = [];
+    const r2 = await makeSyncer((await getUpstreamSync(projectId))!).pollOnce();
+    expect(r2.failedStages).toEqual([]);
+    expect((await getUpstreamSync(projectId))?.last_error).toBeNull();
+  });
+
+  test("issues-list fetch failure does not skip the comment stage", async () => {
+    const { sync } = await setup();
+    issuePages = [[giteaIssue(2)]];
+    issueComments = { 2: [] };
+    repoComments = [];
+    mockFetch();
+    await makeSyncer(sync).pollOnce();
+    await settle();
+
+    const ts = freshTs();
+    repoComments = [giteaComment(456, 2, { created_at: ts, updated_at: ts })];
+    const inner = globalThis.fetch;
+    globalThis.fetch = (async (input: any, init?: any) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (url.startsWith(`${UPSTREAM}/api/v1/repos/acme/widget/issues?`)) {
+        throw new Error("simulated: The operation timed out.");
+      }
+      return inner(input, init);
+    }) as any;
+    const r = await makeSyncer((await getUpstreamSync(projectId))!).pollOnce();
+    await settle();
+
+    expect(r.failedStages).toEqual(["issues-list: simulated: The operation timed out."]);
+    expect(r.commentsImported).toBe(1);
+    expect(await getCommentByUpstreamId(456)).toBeTruthy();
+    expect((await getUpstreamSync(projectId))?.comment_cursor).toBe(ts);
+  });
+});

@@ -52,6 +52,10 @@ export interface UpstreamSyncPollResult {
   issuesImported: number;
   issuesUpdated: number;
   commentsImported: number;
+  // 2026-12-01: stage names that failed this cycle ("issues-list", "probes",
+  // "comments", …). Empty = fully successful poll. Drives the tick-level
+  // partial-poll warning + stall alerting.
+  failedStages: string[];
 }
 
 const GITEA_COMMENT_ISSUE_RE = /\/issues\/(\d+)$/;
@@ -1101,7 +1105,7 @@ export class UpstreamSync {
   }
 
   private async backfillOnce(): Promise<UpstreamSyncPollResult> {
-    const result: UpstreamSyncPollResult = { issuesImported: 0, issuesUpdated: 0, commentsImported: 0 };
+    const result: UpstreamSyncPollResult = { issuesImported: 0, issuesUpdated: 0, commentsImported: 0, failedStages: [] };
     let cursor: string | null = null;
     for (let page = 1; page <= 20; page++) {
       const issues = await this.fetchJson<GiteaIssue[]>(
@@ -1133,12 +1137,20 @@ export class UpstreamSync {
   }
 
   private async liveOnce(): Promise<UpstreamSyncPollResult> {
-    const result: UpstreamSyncPollResult = { issuesImported: 0, issuesUpdated: 0, commentsImported: 0 };
-    const issues = await this.fetchJson<GiteaIssue[]>(
-      this.isGithub
-      ? `/issues?state=all&per_page=30&sort=updated&direction=desc`
-      : `/issues?state=all&type=issues&limit=30&sort=updated&order=desc`
-    );
+    const result: UpstreamSyncPollResult = { issuesImported: 0, issuesUpdated: 0, commentsImported: 0, failedStages: [] };
+    let issues: GiteaIssue[] | null = null;
+    try {
+      issues = await this.fetchJson<GiteaIssue[]>(
+        this.isGithub
+        ? `/issues?state=all&per_page=30&sort=updated&direction=desc`
+        : `/issues?state=all&type=issues&limit=30&sort=updated&order=desc`
+      );
+    } catch (err) {
+      // 2026-12-01 (blind-hour incident): a failed stage records itself and
+      // the cycle keeps going — the comment stage below is the daemon's job
+      // feed and must never be starved by an upstream-stage timeout.
+      result.failedStages.push(`issues-list: ${(err as Error).message}`);
+    }
     let issueCursor = this.sync.issue_cursor;
     const prCandidates: { gi: GiteaIssue; existing: IssueRow }[] = [];
     if (issues) {
@@ -1222,6 +1234,41 @@ export class UpstreamSync {
        }
       }
     }
+    // 2026-12-01 (blind-hour incident): persist stage progress as it lands,
+    // so a later-stage failure cannot force the next cycle to redo this
+    // stage's work (a stale cursor is what made every cycle take the slow
+    // path for 90 minutes straight).
+    if (issueCursor && issueCursor !== this.sync.issue_cursor) {
+      try {
+        await updateUpstreamSyncState(this.project.id, { issueCursor });
+      } catch (err) {
+        result.failedStages.push(`issue-cursor-save: ${(err as Error).message}`);
+      }
+    }
+    try {
+      await this.runProbeStages(result, prCandidates);
+    } catch (err) {
+      result.failedStages.push(`probes: ${(err as Error).message}`);
+    }
+    try {
+      await this.runCommentStage(result);
+    } catch (err) {
+      result.failedStages.push(`comments: ${(err as Error).message}`);
+    }
+    await updateUpstreamSyncState(this.project.id, {
+      lastError: result.failedStages.length > 0 ? result.failedStages.join("; ").slice(0, 480) : null,
+    }).catch((err) => {
+      log.warn(`upstream-sync: state save failed for project ${this.project.id}: ${(err as Error).message}`);
+    });
+    await this.sweepUnannounced();
+    await this.maybeClassifierTick();
+    return result;
+  }
+
+  // 2026-12-01: merge/CI probe stage extracted from liveOnce so a failure
+  // here (timeouts dominate) degrades to one failedStage entry instead of
+  // skipping the comment stage entirely.
+  private async runProbeStages(result: UpstreamSyncPollResult, prCandidates: { gi: GiteaIssue; existing: IssueRow }[]): Promise<void> {
     // 2026-11-10 (owner fix): previously gated on prCandidates.length > 0 —
     // a quiet poll (no PR activity in the item stream) skipped the master
     // check entirely, which is exactly when base-movement conflicts go
@@ -1249,7 +1296,11 @@ export class UpstreamSync {
       await this.probeCiState(c.gi, c.existing, result);
     }
     await this.probeMasterCi(result);
+  }
 
+  // 2026-12-01: comment stage extracted from liveOnce — the most important
+  // stage for job intake; must never be starved by issues/probe failures.
+  private async runCommentStage(result: UpstreamSyncPollResult): Promise<void> {
     // Drain the whole since-window across pages (owner fix 2026-11-07):
     // one single 100-item page used to advance the cursor PAST unprocessed
     // backlog on busy days — those comments were skipped forever (#5808).
@@ -1293,15 +1344,13 @@ export class UpstreamSync {
       log.warn("upstream-sync: comment backlog exceeds 20 pages this cycle — not advancing comment cursor, will re-drain next poll");
       commentCursor = this.sync.comment_cursor;
     }
-
-    await updateUpstreamSyncState(this.project.id, {
-      issueCursor: issueCursor ?? undefined,
-      commentCursor: commentCursor ?? undefined,
-      lastError: null,
-    });
-    await this.sweepUnannounced();
-    await this.maybeClassifierTick();
-    return result;
+    if (commentCursor && commentCursor !== this.sync.comment_cursor) {
+      try {
+        await updateUpstreamSyncState(this.project.id, { commentCursor });
+      } catch (err) {
+        result.failedStages.push(`comment-cursor-save: ${(err as Error).message}`);
+      }
+    }
   }
 
   // Imported-but-unannounced crack (dog/ework-aio#6 2026-10-30): issues #5203/
@@ -1411,22 +1460,30 @@ export class UpstreamSync {
   private async importDiscussionComments(d: GithubDiscussion, emit: boolean): Promise<number> {
     const local = await getIssueByUpstreamNumber(this.project.id, d.number, "discussion");
     if (!local) return 0;
-    const comments = await this.fetchJson<GiteaComment[]>(`/discussions/${d.number}/comments?per_page=50`);
-    if (!comments) return 0;
+    // Walk every page until a short one (same class of bug as issue comments,
+    // owner fix 2026-11-07; the discussion variant missed it 2026-11-14):
+    // a single fixed page truncated long threads FOREVER — newer comments
+    // sat beyond it, were never imported, and the updated_at cursor advanced
+    // past them so they could never be retried (awesome-dsh-plugin/5795).
     let n = 0;
-    for (const gc of comments) {
-      if (await getCommentByUpstreamId(gc.id)) continue;
-      if ((gc.body ?? "").includes("<!-- ework-mirror -->")) continue;
-      const gcAuthor = gc.user?.login ?? "upstream";
-      await ensureUser(gcAuthor, fromGithubBot(gcAuthor) ? "bot" : "human");
-      const body = (gc.body ?? "") + "\n\n<!-- upstream-sync -->";
-      const row = await postComment(local.id, body, gcAuthor, {
-        createdAt: gc.created_at,
-        updatedAt: gc.updated_at,
-        upstreamCommentId: gc.id,
-      });
-      if (emit) void emitCommentEvent(this.project.id, local.id, row.id, this.origin);
-      n++;
+    for (let page = 1; page <= 50; page++) {
+      const comments = await this.fetchJson<GiteaComment[]>(`/discussions/${d.number}/comments?per_page=100&page=${page}`);
+      if (!comments || comments.length === 0) break;
+      for (const gc of comments) {
+        if (await getCommentByUpstreamId(gc.id)) continue;
+        if ((gc.body ?? "").includes("<!-- ework-mirror -->")) continue;
+        const gcAuthor = gc.user?.login ?? "upstream";
+        await ensureUser(gcAuthor, fromGithubBot(gcAuthor) ? "bot" : "human");
+        const body = (gc.body ?? "") + "\n\n<!-- upstream-sync -->";
+        const row = await postComment(local.id, body, gcAuthor, {
+          createdAt: gc.created_at,
+          updatedAt: gc.updated_at,
+          upstreamCommentId: gc.id,
+        });
+        if (emit) void emitCommentEvent(this.project.id, local.id, row.id, this.origin);
+        n++;
+      }
+      if (comments.length < 100) break;
     }
     return n;
   }
@@ -1505,7 +1562,7 @@ export class UpstreamSync {
       if (this.sync.discussion_cursor === null) await this.discussionsBackfill();
       else await this.discussionsLive();
     }
-    if (!this.issuesEnabled) return { issuesImported: 0, issuesUpdated: 0, commentsImported: 0 };
+    if (!this.issuesEnabled) return { issuesImported: 0, issuesUpdated: 0, commentsImported: 0, failedStages: [] };
     return this.isBackfill ? await this.backfillOnce() : await this.liveOnce();
   }
 }
@@ -1517,6 +1574,24 @@ let tickTimer: ReturnType<typeof setInterval> | null = null;
 // (incident: awesome-dsh-plugin silent stop 2026-10-18).
 const inFlight = new Map<number, number>();
 const IN_FLIGHT_TTL_MS = 10 * 60_000;
+// 2026-12-01 (billion-context blind hour, 12:30Z–14:09Z): failed cycles only
+// showed up in upstream_sync.last_error — nobody noticed for ~90 minutes.
+// Alert instead: >= 3 consecutive failed/partial cycles per project, then
+// re-warn every 30 min while it stays stalled.
+const failedCycleCount = new Map<number, number>();
+const lastStallWarnAt = new Map<number, number>();
+function noteStall(projectId: number): void {
+  const n = (failedCycleCount.get(projectId) ?? 0) + 1;
+  failedCycleCount.set(projectId, n);
+  if (n >= 3 && Date.now() - (lastStallWarnAt.get(projectId) ?? 0) >= 30 * 60_000) {
+    lastStallWarnAt.set(projectId, Date.now());
+    log.warn(`upstream-sync: STALLED project=${projectId} — ${n} consecutive failed/partial cycles; check network/proxy/rate limits and upstream_sync.last_error`);
+  }
+}
+function noteStallReset(projectId: number): void {
+  failedCycleCount.set(projectId, 0);
+  lastStallWarnAt.delete(projectId);
+}
 
 async function tick(cfg: Config): Promise<void> {
   const rows = await listEnabledUpstreamSyncs();
@@ -1537,6 +1612,12 @@ async function tick(cfg: Config): Promise<void> {
         const discussionWhitelist = cfgKv[`discussionWhitelist:${project.owner}/${project.name}`] || undefined;
         const sync = new UpstreamSync(row, project, syncOrigin(cfg), discussionsEnabled, issuesEnabled, discussionWhitelist, titleTranslate);
         const r = await sync.pollOnce();
+        if ((r.failedStages ?? []).length > 0) {
+          log.warn(`upstream-sync: partial poll ${project.owner}/${project.name}: ${r.failedStages!.join("; ")}`);
+          noteStall(row.project_id);
+        } else {
+          noteStallReset(row.project_id);
+        }
         if (r.issuesImported || r.issuesUpdated || r.commentsImported) {
           log.info("upstream-sync: polled", {
             project: `${project.owner}/${project.name}`,
@@ -1547,6 +1628,7 @@ async function tick(cfg: Config): Promise<void> {
         }
       } catch (e) {
         log.warn(`upstream-sync: poll failed for project ${row.project_id}: ${(e as Error).message}`);
+        noteStall(row.project_id);
         await updateUpstreamSyncState(row.project_id, { lastError: (e as Error).message }).catch(() => {});
       } finally {
         inFlight.delete(row.project_id);
