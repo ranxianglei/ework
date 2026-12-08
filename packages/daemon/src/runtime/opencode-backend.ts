@@ -179,4 +179,10 @@ export class OpencodeBackend implements RuntimeBackend {
       db.close();
     }
   }
+
+  // v1 runs in-process with the CLI client: killing the client ends the run,
+  // so there is no server-side generation to interrupt.
+  async interruptSession(_sessionId: string): Promise<void> {
+    // no-op by design
+  }
 }

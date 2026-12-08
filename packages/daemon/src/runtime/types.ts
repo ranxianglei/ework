@@ -39,4 +39,13 @@ export interface RuntimeBackend {
   sessionExists(sessionId: string): Promise<boolean>;
 
   getSessionOutputTokens(sessionId: string | undefined): Promise<SessionOutputResult>;
+
+  /**
+   * Best-effort stop of a running server-side session. Implementations must
+   * never throw (log and swallow). v1/opencode and pi run in-process with the
+   * CLI client, so killing the client ends the run — no-op there. opencode2
+   * runs against a shared server that keeps generating after the client dies,
+   * so the daemon must interrupt explicitly.
+   */
+  interruptSession(sessionId: string): Promise<void>;
 }

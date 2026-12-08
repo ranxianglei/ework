@@ -209,6 +209,10 @@ sudo systemctl restart ework-daemon
 | `DAEMON_HOST` | — | `0.0.0.0` | Bind host (use `127.0.0.1` for local-only) |
 | `OPENCODE_BINARY` | — | `opencode` | OpenCode binary path |
 | `OPENCODE_BASE_WORKDIR` | ✅ | — | Parent dir for opencode work dirs |
+| `WORK_RUNTIME` | — | `opencode` | Engine runtime: `opencode` (v1) / `opencode2` (shared v2 server) / `pi` |
+| `OPENCODE_SERVER_URL` | opencode2 | — | Shared opencode v2 server address |
+| `OPENCODE_PASSWORD` | opencode2 | — | Server basic-auth password |
+| `OPENCODE_SERVER_PUBLIC_URL` | — | — | Browser-reachable server address (web UI entry) |
 | `COMPLETION_CHECK_API_KEY` | — | — | Optional: model API key for completion judgment |
 | `COMPLETION_CHECK_BASE_URL` | — | — | Optional: model API base URL |
 | `COMPLETION_CHECK_MODEL` | — | — | Optional: model name |

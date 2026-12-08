@@ -173,6 +173,10 @@ Zod-validated in `src/config.ts`. Key vars (see `.env.example` for the full list
 | `DAEMON_HOST` | no | Default `0.0.0.0` |
 | `OPENCODE_BINARY` | no | Default `opencode` |
 | `OPENCODE_BASE_WORKDIR` | yes | Parent dir for opencode work dirs (e.g. `/home/<user>/projects`) |
+| `WORK_RUNTIME` | no | `opencode` (v1, default) / `opencode2` (shared v2 server) / `pi` |
+| `OPENCODE_SERVER_URL` | opencode2 | Shared opencode v2 server address (e.g. `http://127.0.0.1:49374`) |
+| `OPENCODE_PASSWORD` | opencode2 | Server basic-auth password (from its `service.json`) |
+| `OPENCODE_SERVER_PUBLIC_URL` | no | Browser-reachable address of the same server (web UI entry); defaults to `OPENCODE_SERVER_URL` |
 
 ### 2.7 Storage Paths
 

@@ -291,14 +291,14 @@ export class Store {
     return rows.map(rowToSession);
   }
 
-  async listSessionsWithPid(daemonId: number): Promise<Array<{ id: string; opencodePid: number }>> {
-    const rows = await getDB().all<{ uid: string; opencode_pid: number }>(
-      `SELECT s.uid, s.opencode_pid FROM {{op_sessions}} s
+  async listSessionsWithPid(daemonId: number): Promise<Array<{ id: string; opencodePid: number; opencodeSessionId?: string }>> {
+    const rows = await getDB().all<{ uid: string; opencode_pid: number; opencode_session_id: string | null }>(
+      `SELECT s.uid, s.opencode_pid, s.opencode_session_id FROM {{op_sessions}} s
        INNER JOIN {{issues}} i ON i.uid = s.issue_id
        WHERE s.opencode_pid IS NOT NULL AND i.owner_daemon_id = ?`,
       [daemonId]
     );
-    return rows.map((r) => ({ id: r.uid, opencodePid: r.opencode_pid }));
+    return rows.map((r) => ({ id: r.uid, opencodePid: r.opencode_pid, opencodeSessionId: r.opencode_session_id ?? undefined }));
   }
 
   async listNonIdleSessions(): Promise<OpSession[]> {

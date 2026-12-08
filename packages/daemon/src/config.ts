@@ -44,6 +44,14 @@ export const configSchema = z.object({
     dbPath: z.string().default(
       `${process.env.XDG_DATA_HOME ?? join(homedir(), ".local", "share")}/opencode/opencode.db`
     ),
+    // opencode2 (v2 server) runtime: the shared server address + its basic-auth
+    // password. Unused by the v1/pi runtimes.
+    serverUrl: z.string().default(""),
+    password: z.string().default(""),
+    // Optional browser-reachable address of the same server (the web UI opens
+    // this from the user's browser, which may not share the daemon's network
+    // view). Falls back to serverUrl when unset.
+    serverPublicUrl: z.string().default(""),
     defaultModel: z.string().default(""),
     modelPool: z.array(z.string()).default([]),
     modelCooldownMs: z.number().int().default(15 * 60_000),
@@ -53,7 +61,7 @@ export const configSchema = z.object({
     provider: z.string().default("bailian"),
     defaultModel: z.string().default(""),
   }).optional(),
-  runtime: z.enum(["opencode", "pi"]).default("opencode"),
+  runtime: z.enum(["opencode", "opencode2", "pi"]).default("opencode"),
   work: z.object({
     capacity: z.coerce.number().int().positive().default(4),
     maxConcurrent: z.coerce.number().int().positive().default(4),
@@ -332,6 +340,9 @@ export function loadConfig(): Config {
         workdirTtlDays: Number(process.env.WORK_WORKDIR_TTL_DAYS ?? 0) || 0,
         minFreeMb: Number(process.env.WORK_MIN_FREE_MB ?? 1024) || 0,
         dbPath: process.env.OPENCODE_DB_PATH ?? `${process.env.XDG_DATA_HOME ?? join(homedir(), ".local", "share")}/opencode/opencode.db`,
+        serverUrl: process.env.OPENCODE_SERVER_URL ?? "",
+        password: process.env.OPENCODE_PASSWORD ?? "",
+        serverPublicUrl: process.env.OPENCODE_SERVER_PUBLIC_URL ?? "",
         defaultModel: process.env.WORK_DEFAULT_MODEL ?? TEST_DEFAULTS.opencode.defaultModel,
         modelPool: (process.env.WORK_MODEL_POOL ?? "").split(",").map((s) => s.trim()).filter(Boolean),
         modelCooldownMs: Math.max(1, Number(process.env.WORK_MODEL_COOLDOWN_MIN ?? 15)) * 60_000,
@@ -341,7 +352,7 @@ export function loadConfig(): Config {
         provider: process.env.WORK_PI_PROVIDER ?? "bailian",
         defaultModel: process.env.WORK_PI_DEFAULT_MODEL ?? process.env.WORK_DEFAULT_MODEL ?? "",
       },
-      runtime: (process.env.WORK_RUNTIME ?? "opencode").trim().toLowerCase() as "opencode" | "pi",
+      runtime: (process.env.WORK_RUNTIME ?? "opencode").trim().toLowerCase() as "opencode" | "opencode2" | "pi",
       work: readWorkSection(),
       db: readDbSection(TEST_DEFAULTS.db.path),
       completionCheck: process.env.COMPLETION_CHECK_API_KEY ? {
@@ -391,6 +402,9 @@ export function loadConfig(): Config {
         workdirTtlDays: Number(process.env.WORK_WORKDIR_TTL_DAYS ?? 0) || 0,
         minFreeMb: Number(process.env.WORK_MIN_FREE_MB ?? 1024) || 0,
       dbPath: process.env.OPENCODE_DB_PATH ?? `${process.env.XDG_DATA_HOME ?? join(homedir(), ".local", "share")}/opencode/opencode.db`,
+      serverUrl: process.env.OPENCODE_SERVER_URL ?? "",
+      password: process.env.OPENCODE_PASSWORD ?? "",
+      serverPublicUrl: process.env.OPENCODE_SERVER_PUBLIC_URL ?? "",
       defaultModel: process.env.WORK_DEFAULT_MODEL ?? "",
       modelPool: (process.env.WORK_MODEL_POOL ?? "").split(",").map((s) => s.trim()).filter(Boolean),
       modelCooldownMs: Math.max(1, Number(process.env.WORK_MODEL_COOLDOWN_MIN ?? 15)) * 60_000,
@@ -400,7 +414,7 @@ export function loadConfig(): Config {
       provider: process.env.WORK_PI_PROVIDER ?? "bailian",
       defaultModel: process.env.WORK_PI_DEFAULT_MODEL ?? process.env.WORK_DEFAULT_MODEL ?? "",
     },
-    runtime: (process.env.WORK_RUNTIME ?? "opencode").trim().toLowerCase() as "opencode" | "pi",
+    runtime: (process.env.WORK_RUNTIME ?? "opencode").trim().toLowerCase() as "opencode" | "opencode2" | "pi",
     work: readWorkSection(),
     db: readDbSection(PRODUCTION_DB_DEFAULT),
     completionCheck: process.env.COMPLETION_CHECK_API_KEY ? {

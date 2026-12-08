@@ -28,6 +28,13 @@ export async function buildSessionList(
     sessions = sessions.filter((s) => s.title.toLowerCase().includes(needle) || s.id.toLowerCase().includes(needle));
   }
   const rows = sessions.map(sessionRow).join("");
+  // opencode2 server web UI entry (hidden when the daemon runs v1/pi or is
+  // unreachable — webEntry() never throws). The link hits /sessions/web, which
+  // mints a fresh single-use pair code per click.
+  const webEntry = await client.webEntry().catch(() => null);
+  const webEntryLink = webEntry
+    ? `<a href="/sessions/web" target="_blank" rel="noopener" title="在 opencode server 的 web 页面实时交互" style="color:var(--header-text);text-decoration:none;margin-left:auto">🌐 OpenCode Web</a>`
+    : "";
 
   const html = `<!doctype html>
 <html lang="zh"><head><meta charset="utf-8">
@@ -48,7 +55,7 @@ export async function buildSessionList(
 .sd-badge{background:var(--bg);border:1px solid var(--border);border-radius:4px;padding:0 .3rem;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px}
 .empty{padding:2rem;text-align:center;color:var(--text-muted)}
 </style></head><body>
-<header class="nav" style="display:flex;align-items:center;gap:.5rem;padding:.55rem 1rem;background:var(--header-bg);color:var(--header-text);font-size:13px"><a href="/" title="ework 主页" style="color:var(--header-text)">🏠</a><span style="opacity:.8"> · OpenCode 会话 ${sessions.length}</span></header>
+<header class="nav" style="display:flex;align-items:center;gap:.5rem;padding:.55rem 1rem;background:var(--header-bg);color:var(--header-text);font-size:13px"><a href="/" title="ework 主页" style="color:var(--header-text)">🏠</a><span style="opacity:.8"> · OpenCode 会话 ${sessions.length}</span>${webEntryLink}</header>
 ${tabNavHTML("sessions", viewer ? { login: viewer.login, is_admin: viewer.is_admin } : undefined)}
 <form class="sbar" method="get" action="/sessions">
   <input name="q" value="${escapeAttr(q)}" placeholder="按标题或会话 ID 搜索…" autocomplete="off">

@@ -171,6 +171,12 @@ export class PiBackend implements RuntimeBackend {
     }
   }
 
+  // pi runs in-process with the CLI client: killing the client ends the run,
+  // so there is no server-side generation to interrupt.
+  async interruptSession(_sessionId: string): Promise<void> {
+    // no-op by design
+  }
+
   private resolveSessionDir(): string {
     const envDir = process.env.PI_CODING_AGENT_SESSION_DIR;
     if (envDir) return envDir;

@@ -11,6 +11,7 @@ import { formatKey, parseKey } from "./trackers/types";
 import type { BadgeEntry } from "./trackers/types";
 import type { RuntimeBackend, RuntimeHandle } from "./runtime/types";
 import { OpencodeBackend } from "./runtime/opencode-backend";
+import { OpencodeServerBackend } from "./runtime/opencode-server-backend";
 import { PiBackend } from "./runtime/pi-backend";
 import { downloadIssueAttachments, attachmentNote } from "./attachments";
 import { reconcileWebIssues } from "./sync/web-reconcile";
@@ -571,12 +572,18 @@ function createDefaultBackend(cfg: Config): RuntimeBackend {
   if (cfg.runtime === "pi" && cfg.pi) {
     return new PiBackend(cfg.pi.binary, cfg.pi.provider, cfg.pi.defaultModel, cfg.childEnvDeny);
   }
+  if (cfg.runtime === "opencode2") {
+    return new OpencodeServerBackend(cfg.opencode.binary, cfg.opencode.serverUrl, cfg.opencode.password, cfg.childEnvDeny);
+  }
   return new OpencodeBackend(cfg.opencode.binary, cfg.opencode.dbPath, cfg.childEnvDeny);
 }
 
 function createBackendFor(cfg: Config, runtime: string): RuntimeBackend {
   if (runtime === "pi" && cfg.pi) {
     return new PiBackend(cfg.pi.binary, cfg.pi.provider, cfg.pi.defaultModel, cfg.childEnvDeny);
+  }
+  if (runtime === "opencode2") {
+    return new OpencodeServerBackend(cfg.opencode.binary, cfg.opencode.serverUrl, cfg.opencode.password, cfg.childEnvDeny);
   }
   return new OpencodeBackend(cfg.opencode.binary, cfg.opencode.dbPath, cfg.childEnvDeny);
 }
@@ -1049,6 +1056,10 @@ export class Engine {
     const issueKey = k.slice(0, k.lastIndexOf("@"));
     if (opencodeSessionId) {
       const wants = opencodeSessionId.startsWith("ses_") ? "opencode" : "pi";
+      // v2 sessions share the "ses_" prefix with v1: under the opencode2
+      // runtime they belong to the configured backend (the v2 server), not to
+      // a v1 side backend that would look them up in the wrong store.
+      if (wants === "opencode" && this.cfg.runtime === "opencode2") return this.backend;
       if (wants !== this.cfg.runtime) return this.altBackendFor(wants);
       return this.backend;
     }
@@ -1789,7 +1800,7 @@ export class Engine {
     if (event.cloneUrl) {
       this.cloneUrls.set(issueMapKey, event.cloneUrl);
     }
-    if (event.runtime === "pi" || event.runtime === "opencode") {
+    if (event.runtime === "pi" || event.runtime === "opencode" || event.runtime === "opencode2") {
       this.issueRuntimes.set(issueMapKey, event.runtime);
     }
     if (event.sender) {
@@ -2885,6 +2896,10 @@ Check states: read the mirror cache (see AGENTS.md), do not poll gh for check st
         try { process.kill(pid, 0); } catch { break; }
       }
       try { process.kill(pid, "SIGKILL"); } catch { /* dead */ }
+      // opencode2: killing the client does not stop the server-side run.
+      if (session.opencodeSessionId) {
+        void this.backendFor(k, session.opencodeSessionId).interruptSession(session.opencodeSessionId);
+      }
     } catch { /* already dead */ }
     return true;
   }
@@ -5530,7 +5545,7 @@ Check states: read the mirror cache (see AGENTS.md), do not poll gh for check st
   }
 
   private async cleanupGlobalOrphans(): Promise<void> {
-    let sessions: Array<{ id: string; opencodePid: number }>;
+    let sessions: Array<{ id: string; opencodePid: number; opencodeSessionId?: string }>;
     try {
       sessions = await this.store.listSessionsWithPid(this.daemonId);
     } catch { return; }
@@ -5545,7 +5560,7 @@ Check states: read the mirror cache (see AGENTS.md), do not poll gh for check st
         const cmdline = readFileSync(`/proc/${s.opencodePid}/cmdline`, "utf8");
         const exe = cmdline.split("\0")[0] ?? "";
         const base = exe.split("/").pop() ?? "";
-        if (base !== binaryName && base !== "opencode" && base !== "pi") continue;
+        if (base !== binaryName && base !== "opencode" && base !== "opencode2" && base !== "pi") continue;
       } catch { continue; }
 
       let ppid = -1;
@@ -5558,6 +5573,11 @@ Check states: read the mirror cache (see AGENTS.md), do not poll gh for check st
       if (ppid === 1) {
         log.info(`engine: killing orphaned pid=${s.opencodePid} (PPID=1, session ${s.id})`);
         try { killTree(s.opencodePid); } catch { /* dead */ }
+        if (s.opencodeSessionId) {
+          // opencode2: the server keeps generating after the client dies —
+          // stop the server-side run too (no-op for v1/pi backends).
+          void this.backend.interruptSession(s.opencodeSessionId);
+        }
         killed++;
       }
     }

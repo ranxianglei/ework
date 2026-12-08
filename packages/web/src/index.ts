@@ -868,6 +868,21 @@ async function handle(req: Request, url: URL, ip: string, ctx: { authed: boolean
     }
   }
 
+  // One-click entry into the opencode2 server's own web UI (live chat view).
+  // The daemon mints a fresh single-use pair code per click; falls back to the
+  // bare server URL (basic-auth prompt) when pairing is unavailable.
+  if (url.pathname === "/sessions/web" && req.method === "GET") {
+    try {
+      const entry = await opencode.webEntry();
+      if (!entry) {
+        return html(errorPage("404", "未配置 opencode2 server:当前 daemon 未运行 opencode2 runtime(WORK_RUNTIME=opencode2)"), 404);
+      }
+      return Response.redirect(entry.pairUrl ?? entry.serverUrl, 302);
+    } catch (e) {
+      return html(errorPage("打开失败", errMsg(e)), 502);
+    }
+  }
+
   if (url.pathname.match(SESSIONS_RE)) {
     const q = url.searchParams.get("q")?.trim() ?? "";
     try {
@@ -2278,7 +2293,7 @@ async function handle(req: Request, url: URL, ip: string, ctx: { authed: boolean
         const form = await req.formData().catch(() => new FormData());
         const runtime = String(form.get("runtime") ?? "").trim().slice(0, 32);
         await updateIssueRuntime(issue.id, runtime);
-        return json({ ok: true, runtime: runtime === "pi" || runtime === "opencode" ? runtime : "" });
+        return json({ ok: true, runtime: runtime === "pi" || runtime === "opencode" || runtime === "opencode2" ? runtime : "" });
       } catch (e) {
         return json({ error: errMsg(e) }, e instanceof StoreError ? e.status : 500);
       }
@@ -2310,7 +2325,7 @@ async function handle(req: Request, url: URL, ip: string, ctx: { authed: boolean
         const formRuntime = String(form.get("runtime") ?? "").trim();
         const issueOpts: { model?: string; runtime?: string } = {};
         if (model) issueOpts.model = model;
-        if (formRuntime === "pi" || formRuntime === "opencode") issueOpts.runtime = formRuntime;
+        if (formRuntime === "pi" || formRuntime === "opencode" || formRuntime === "opencode2") issueOpts.runtime = formRuntime;
         const issue = await createIssue(project.id, title, body, ctx.user!.login, issueOpts);
         await bindOrphanAttachments(extractAttachmentUUIDs(body), issue.id, ctx.user!.login);
         void emitIssueEvent(project.id, issue.id, "opened", url.origin);

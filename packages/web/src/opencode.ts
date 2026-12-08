@@ -220,6 +220,12 @@ export class OpencodeClient {
     }
   }
 
+  // Local mode has no daemon to ask for a pair code — the v2 web UI entry is
+  // a daemon-side feature (and v1 has no server to open at all).
+  async webEntry(): Promise<WebEntry | null> {
+    return null;
+  }
+
   // Direct read-only DB pass producing the same SessionExport shape as the CLI,
   // so the rest of the renderer is unchanged. message.data carries role/agent/
   // time/tokens; part.data carries {type,text/tool/state}. User messages store
@@ -345,6 +351,14 @@ export interface OpencodeClientInterface {
   exportSession(id: string): Promise<SessionExport>;
   exportSessionRaw(id: string): Promise<string>;
   listModels(): Promise<string[]>;
+  /** One-shot browser access to the opencode2 server web UI, or null when
+   *  the runtime doesn't provide it (v1/pi, daemon unreachable, ...). */
+  webEntry(): Promise<WebEntry | null>;
+}
+
+export interface WebEntry {
+  serverUrl: string;
+  pairUrl: string | null;
 }
 
 export class RemoteOpencodeClient implements OpencodeClientInterface {
@@ -381,6 +395,18 @@ export class RemoteOpencodeClient implements OpencodeClientInterface {
 
   async listModels(): Promise<string[]> {
     return [];
+  }
+
+  async webEntry(): Promise<WebEntry | null> {
+    try {
+      const res = await fetch(`${this.base}/api/opencode/web-entry`);
+      if (!res.ok) return null;
+      const data = (await res.json()) as Partial<WebEntry>;
+      if (!data || typeof data.serverUrl !== "string" || !data.serverUrl) return null;
+      return { serverUrl: data.serverUrl, pairUrl: typeof data.pairUrl === "string" ? data.pairUrl : null };
+    } catch {
+      return null;
+    }
   }
 }
 
@@ -443,6 +469,16 @@ export class MultiDaemonOpencodeClient implements OpencodeClientInterface {
       }
     }
     return [...models];
+  }
+
+  async webEntry(): Promise<WebEntry | null> {
+    // First daemon that actually provides an entry wins (a v1 daemon answers
+    // null, which Promise.any would treat as a fulfillment).
+    const results = await Promise.allSettled(this.clients.map((c) => c.webEntry()));
+    for (const r of results) {
+      if (r.status === "fulfilled" && r.value) return r.value;
+    }
+    return null;
   }
 }
 

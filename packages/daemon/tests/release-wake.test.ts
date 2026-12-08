@@ -131,6 +131,7 @@ class FakeBackend implements RuntimeBackend {
   async lastSessionModel(): Promise<LastModelResult> { return { model: "fake/model" }; }
   async sessionExists(): Promise<boolean> { return true; }
   async getSessionOutputTokens(): Promise<SessionOutputResult> { return { hasOutput: true, tokenCount: 5 }; }
+  async interruptSession(): Promise<void> { /* no-op by design */ }
 }
 
 function makeConfig(releaseWake: boolean): Config {

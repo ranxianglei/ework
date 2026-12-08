@@ -4,6 +4,7 @@ import type { Engine } from "./opencode";
 import type { GroupConfig } from "./opencode";
 import type { IssueTracker, TrackerEvent } from "./trackers/types";
 import { OpencodeReader, OpencodeReaderError } from "./opencode-reader";
+import { ServerOpencodeReader } from "./opencode-server-reader";
 import { listDir, readFile, readFileSince, FileApiError } from "./file-api";
 import { log, uptimeSeconds, version } from "./logger";
 
@@ -40,7 +41,12 @@ export function createServer(
   engine: Engine,
   trackers: TrackerMap
 ) {
-  const reader = new OpencodeReader(cfg.opencode.binary, cfg.opencode.dbPath);
+  // v2 sessions live server-side; the v1 reader reads a local SQLite DB that
+  // v2 never writes. Pick the reader that matches the configured runtime.
+  const reader =
+    cfg.runtime === "opencode2"
+      ? new ServerOpencodeReader(cfg.opencode.serverUrl, cfg.opencode.password)
+      : new OpencodeReader(cfg.opencode.binary, cfg.opencode.dbPath);
   async function handleWebhook(req: Request, tracker: IssueTracker): Promise<Response> {
     const rawBody = await req.text();
     const headers: Record<string, string | null> = {};
@@ -158,6 +164,32 @@ export function createServer(
       const limit = Math.min(Math.max(Number(url.searchParams.get("limit") ?? "50"), 1), 500);
       const sessions = await reader.listSessions(limit);
       return json(sessions);
+    }
+
+    // One-shot browser access to the opencode2 server's web UI. The pair code
+    // is single-use and expires (~5 min), so it is minted per click — the web
+    // side links straight here and the server redirects to the pair URL.
+    if (pathname === "/api/opencode/web-entry" && req.method === "GET") {
+      if (cfg.runtime !== "opencode2" || !cfg.opencode.serverUrl) {
+        return json({ error: "opencode2 runtime not configured" }, 404);
+      }
+      const publicUrl = (cfg.opencode.serverPublicUrl || cfg.opencode.serverUrl).replace(/\/$/, "");
+      try {
+        const token = Buffer.from(`opencode:${cfg.opencode.password}`).toString("base64");
+        const res = await fetch(`${cfg.opencode.serverUrl}/api/pair`, {
+          method: "POST",
+          headers: { Authorization: `Basic ${token}` },
+          signal: AbortSignal.timeout(10_000),
+        });
+        if (!res.ok) return json({ error: `opencode2 server pair failed: HTTP ${res.status}` }, 502);
+        const body = (await res.json()) as { code?: string };
+        if (!body.code) return json({ error: "opencode2 server pair failed: no code in response" }, 502);
+        return json({ serverUrl: publicUrl, pairUrl: `${publicUrl}/auth/connect/${body.code}` });
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        log.warn(`api: web-entry pair failed: ${msg}`);
+        return json({ error: "opencode2 server unreachable" }, 502);
+      }
     }
 
     const ocExportMatch = pathname.match(/^\/api\/opencode\/sessions\/([A-Za-z0-9_-]+)\/export$/);
