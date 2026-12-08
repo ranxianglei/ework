@@ -66,6 +66,12 @@ export const configSchema = z.object({
   opencodeDbPath: z.string().default(
     `${process.env.XDG_DATA_HOME || `${process.env.HOME}/.local/share`}/opencode/opencode.db`
   ),
+  // When set, the web reads ALL opencode session data (list/export/web-entry)
+  // from this daemon's HTTP reader API instead of reading opencode.db directly.
+  // Required for the opencode2 runtime: v2 sessions live in the v2 server's DB,
+  // which the web cannot (and should not) read with v1 SQL. Example:
+  // WORK_OPENCODE_READER_URL=http://127.0.0.1:3101
+  opencodeReaderUrl: z.string().default(""),
   contextBudget: z.coerce.number().int().positive().default(200000),
   collapseLines: z.coerce.number().int().positive().default(16),
   fileRoots: z
@@ -183,6 +189,7 @@ export async function loadConfig(): Promise<Config> {
     accessLogPath: process.env.WORK_ACCESS_LOG ?? "/tmp/ework-access.log",
     opencodeBin: process.env.WORK_OPENCODE_BIN,
     opencodeDbPath: process.env.WORK_OPENCODE_DB,
+    opencodeReaderUrl: process.env.WORK_OPENCODE_READER_URL,
     contextBudget: db.contextBudget ?? process.env.WORK_CONTEXT_BUDGET,
     collapseLines: db.collapseLines ?? process.env.WORK_COLLAPSE_LINES,
     fileRoots: db.fileRoots ?? process.env.WORK_FILE_ROOTS,

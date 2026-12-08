@@ -483,6 +483,9 @@ export class MultiDaemonOpencodeClient implements OpencodeClientInterface {
 }
 
 export function createOpencodeClient(cfg: Config, daemonEndpoint?: string): OpencodeClientInterface {
+  if (cfg.opencodeReaderUrl) {
+    return new RemoteOpencodeClient(cfg.opencodeReaderUrl);
+  }
   if (daemonEndpoint && !isLocalhost(daemonEndpoint)) {
     return new RemoteOpencodeClient(daemonEndpoint);
   }
