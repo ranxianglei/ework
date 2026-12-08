@@ -1,4 +1,4 @@
-import type { OpencodeClientInterface, SessionListItem, SessionExport, SessionMessage, MessagePart, ToolState } from "../opencode";
+import type { OpencodeClientInterface, SessionListItem, SessionExport, SessionMessage, MessagePart, ToolState, WebEntry } from "../opencode";
 import type { SessionDaemonInfo } from "../coordination";
 import { THEME_CSS, escapeHtml, escapeAttr, tabNavHTML } from "../render/layout";
 import { renderMarkdown, linkifySessionIDs, linkifyAbsPaths } from "../render/markdown";
@@ -82,7 +82,10 @@ function sessionRow(s: SessionListItem): string {
 
 export async function buildSessionView(client: OpencodeClientInterface, id: string, desc: boolean, collapseLines: number, limit = 30, all = false): Promise<{ html: string }> {
   const data = await client.exportSession(id);
-  return buildSessionViewFromData(data, { desc, collapseLines, limit, all });
+  // Same entry the list page shows; null when the daemon runs v1/pi (webEntry()
+  // never throws, so this is fire-and-forget safe).
+  const webEntry = await client.webEntry().catch(() => null);
+  return buildSessionViewFromData(data, { desc, collapseLines, limit, all, webEntry });
 }
 
 export interface SessionViewOpts {
@@ -90,12 +93,16 @@ export interface SessionViewOpts {
   collapseLines: number;
   limit: number;
   all?: boolean;
+  webEntry?: WebEntry | null;
 }
 
 // Renders any SessionExport — opencode exports and pi-converted transcripts
 // share this path so both viewers stay feature-identical.
 export function buildSessionViewFromData(data: SessionExport, opts: SessionViewOpts): { html: string } {
-  const { desc, collapseLines, limit, all = false } = opts;
+  const { desc, collapseLines, limit, all = false, webEntry = null } = opts;
+  const webEntryLink = webEntry
+    ? `<a href="/sessions/web" target="_blank" rel="noopener" title="在 opencode server 的 web 页面实时交互" style="color:var(--header-text);text-decoration:none;margin-left:auto">🌐 OpenCode Web</a>`
+    : "";
   const info = data.info;
   const title = info.title || info.id;
   const created = info.time.created ? relTimeMs(info.time.created) : "";
@@ -237,6 +244,7 @@ export function buildSessionViewFromData(data: SessionExport, opts: SessionViewO
   <a href="/" style="color:var(--header-text)">🏠</a><span style="opacity:.5">/</span>
   <a href="/sessions" style="color:var(--header-text)">会话</a><span style="opacity:.5">/</span>
   <span style="opacity:.85">${escapeHtml(title)}</span>
+  ${webEntryLink}
 </header>
 <div class="meta-bar">
   <h1>${escapeHtml(title)}</h1>
