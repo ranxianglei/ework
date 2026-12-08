@@ -228,6 +228,7 @@ export function renderLayout(props: LayoutProps, inner: string, initialItems: st
     ? `<span class="model-select-wrap"><select class="model-select" id="issueRuntimeSelect" title="此 issue 的运行时（新会话生效）">
   <option value="" ${props.runtimeSelect.current === "" ? "selected" : ""}>默认运行时</option>
   <option value="opencode" ${props.runtimeSelect.current === "opencode" ? "selected" : ""}>opencode</option>
+  <option value="opencode2" ${props.runtimeSelect.current === "opencode2" ? "selected" : ""}>opencode2</option>
   <option value="pi" ${props.runtimeSelect.current === "pi" ? "selected" : ""}>pi</option>
 </select><button type="button" class="action-btn model-save-btn" id="issueRuntimeSave" title="保存运行时选择">💾</button></span>`
     : "";

@@ -19,6 +19,7 @@ export function buildIssueNew(owner: string, repo: string, writesEnabled: boolea
   <select name="runtime" class="new-model">
   <option value="">默认运行时（daemon 设置）</option>
   <option value="opencode">opencode</option>
+  <option value="opencode2">opencode2</option>
   <option value="pi">pi</option>
 </select>
   <div class="new-actions"><label class="new-upload" title="上传图片/附件">📎<input type="file" id="newFile" multiple></label><span id="newUpStatus" class="new-upstatus"></span><a class="new-cancel" href="${escapeAttr(listHref)}">取消</a><button type="submit" id="newSubmit">创建工单</button></div>
