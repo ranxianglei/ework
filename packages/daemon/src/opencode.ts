@@ -194,6 +194,17 @@ export function hasRecentBotReply(
  * the work entirely. Duplicate-run cost < lost-work cost, so the list stays
  * narrow and explicit.
  */
+/**
+ * True while the engine's ⏳ progress comment for a session still says the run
+ * is in flight ("⏳ … processing, running for N min"). finishRun edits the
+ * same comment to a terminal marker ("✅ completed" / "⚡ interrupted") once
+ * the run ends, so a terminal body means the live path ran to completion
+ * before the daemon died. Exported for unit testing.
+ */
+export function progressStillOpen(body: string): boolean {
+  return body.includes("⏳") && /processing, running for/.test(body);
+}
+
 const IN_PROGRESS_PATTERNS: RegExp[] = [
   /进行中/, /稍后/, /稍等/, /请稍候/, /收到/, /开始执行/, /正在处理/, /继续处理/, /马上/, /接着处理/,
   /\bwip\b/i, /\bin progress\b/i, /\bworking on it\b/i, /\bwill follow up\b/i, /\bfollow-up soon\b/i,
@@ -763,6 +774,25 @@ const REPLY_LANGUAGE_RULE =
 const RC_EIGHT_QUESTION_RULE =
   `Root-cause thread contract (owner policy 2026-11-12): this is a [根因]/[Root Cause] thread — its deliverable is a VERDICT, not activity. Your FINAL reply on this thread MUST end with the 8-question checklist (8问) IN CHINESE, one numbered line each: 1. 这是啥问题（大白话+触发条件） 2. 根本原因是啥（组件+机制，知道就给 file:line） 3. 如何修复（已做的修复或建议修法） 4. 能否合并/关闭（结论+依据：测试/CI/回归分析） 5. URL（相关线程/PR 链接） 6. 影响面（哪些代码路径/用户） 7. 测试（什么钉住它） 8. 风险（还可能坏在哪）。A line you cannot answer honestly gets 「待验证：原因」 — never omit a line, never pad it.`;
 
+// Release-PR contract (owner policy 2026-11-17): a release PR is the
+// highest-priority thread of the whole fleet. The worker must review the
+// full diff, fix small findings directly on the release branch, and end the
+// FINAL reply with the same 8-question checklist so the owner gets a single
+// merge/no-merge verdict — not silence (2026-11-16: release v0.1.216 PR sat
+// unreviewed and un-asked for hours after the worker finished).
+export const RELEASE_REVIEW_RULE =
+  `Release-PR contract (owner policy 2026-11-17): this is a RELEASE pull request — the highest-priority thread. Review the full diff (last release tag → head), fix small findings directly on this branch (commit tag "(PR#NNNN review)"), and report big findings instead of guessing. Your FINAL reply on this thread MUST end with the 8-question checklist (8问) IN CHINESE, one numbered line each: 1. 这是啥问题（这个 release 要发什么，大白话） 2. 根本原因是啥（diff 里最重的改动+机制） 3. 如何修复（你已修的：commit 号；建议修的） 4. 能否合并/发布（结论+依据：测试/CI/回归分析） 5. URL（release PR/相关线程链接） 6. 影响面（哪些代码路径/用户） 7. 测试（什么钉住它） 8. 风险（还可能坏在哪）。A line you cannot answer honestly gets 「待验证：原因」 — never omit a line, never pad it.`;
+
+/** 8-question contract picker (owner policies 2026-11-12 / 2026-11-17):
+ *  [根因]/[Root Cause] threads get the RC verdict rule; release PRs get the
+ *  release-review rule; anything else gets no rule. */
+export const RELEASE_PR_RE = /release v?\d+\.\d+\.\d+/i;
+
+export function eightQuestionRuleFor(title: string | undefined): string {
+  if (/^\[(根因|Root Cause)\]/i.test(title ?? "")) return RC_EIGHT_QUESTION_RULE;
+  return RELEASE_PR_RE.test(title ?? "") ? RELEASE_REVIEW_RULE : "";
+}
+
 export class Engine {
   private cfg: Config;
   private store: Store;
@@ -944,6 +974,12 @@ export class Engine {
   // on a corrupted image part the model 500s on; every replay re-sent it).
   // Healthy completion resets it; ≥3 arms the fresh-session reset at spawn.
   private stuckKillCount = new Map<string, number>();
+  // Stuck-backoff holds keyed by MESSAGE id (2026-11-14): msg id → retry_after
+  // ISO. The sweep reads this in addition to the row's retry_after because the
+  // execProcess park ('interrupted') lands a tick after our setRetryAfter and
+  // its status flip CLEARS retry_after (op.ts updateMessageStatus) — the
+  // in-memory hold bridges that gap. Entries are pruned lazily (6h ceiling).
+  private stuckBackoffHolds = new Map<string, string>();
   /** Degrade-notice throttling for capped auto lanes (owner directive
    * 2026-10-24): `${issue.id}:${lane}` → last notify timestamp. In-memory
    * only — a restart may re-notify once, which is acceptable. */
@@ -1016,6 +1052,16 @@ export class Engine {
   private static MAX_PENDING_AGE_MS = 128 * 60 * 60_000;
   private static MAX_STUCK_NUDGE_ROUNDS = 1;
   private static MAX_RUNTIME_MS = 3 * 60 * 60 * 1000;
+  // Congestion backoff for stuck-kills (2026-11-14, owner): under high load a
+  // stalled session was force-killed and re-dispatched in seconds — stall →
+  // kill → immediate nudge → stall again, an infinite loop burning a full
+  // 30-40min model cycle per pass. The parked message now rides the
+  // messages.retry_after hold instead: 30min after the first stuck-kill,
+  // doubling per consecutive kill, capped at 6h; giving up after the nudge
+  // budget waits a flat 2h.
+  static readonly STUCK_BACKOFF_BASE_MS = 30 * 60 * 1000;
+  static readonly STUCK_BACKOFF_MAX_MS = 6 * 60 * 60 * 1000;
+  static readonly STUCK_GIVEUP_HOLD_MS = 2 * 60 * 60 * 1000;
   private static OBSERVER_INTERVAL_MS = 5 * 60 * 1000;
   private static WEB_RECONCILE_INTERVAL_MS = 60 * 60_000;
   // CI-lane post-fix verification (audit RC3).
@@ -2073,6 +2119,12 @@ Check states: read the mirror cache (see AGENTS.md), do not poll gh for check st
       `Push discipline (owner policy 2026-11-07): other agents may be working on this same PR branch concurrently — before EVERY push run \`git fetch origin\` and integrate the remote head (\`git pull --rebase origin/<branch>\`); NEVER force-push except when completing a conflict-rebase this task explicitly told you to perform; if a push is rejected twice or your rebase hits conflicts you did not cause, STOP and report it plainly in your reply — do not fight for the branch.`;
     const statusFreshness =
       `Status freshness (owner policy 2026-11-07): never assert CI green/red, merge state, labels, or approvals from memory or from earlier comments — verify against the LIVE sources available to you IN THIS RUN first; if you cannot verify it live, say so instead of guessing.`;
+    // CI-hold marker convention (owner policy 2026-11-15, billion-context #6783/PR #6784):
+    // every intermediate push carries [ework:ci-held] in its commit message (repo
+    // workflows skip all PR jobs on it); exactly ONE unmarked final head push is the
+    // branch's single full CI pass. No more one-push-one-fleet queue floods.
+    const ciHoldDiscipline =
+      `CI-hold push discipline (owner policy 2026-11-15): every push that is NOT the final head of this PR MUST carry the line [ework:ci-held] in its commit message — put it in the commit BODY (git commit -m "<subject>" -m "[ework:ci-held]"). Those pushes trigger NO CI. Only the FINAL head push — the exact commit you want reviewed, pushed after you verified the work locally — must NOT carry the marker; it is this branch's one full CI pass. At wake, check the branch head first: if its commit message still carries [ework:ci-held], a previous run died mid-session — finish the work and push the unmarked final commit.`;
     const windowMs = this.cfg.work.autoLaneWindowMs;
     const cap = this.engineerCap;
     const attempts = await this.store.countAutoLaneEngineerMessages(
@@ -2106,7 +2158,7 @@ Check states: read the mirror cache (see AGENTS.md), do not poll gh for check st
     }
     if (parts.ci) {
       const checkList = parts.ci.checks.map((c) => `- ${c.name}${c.html_url ? ` (${c.html_url})` : ""}`).join("\n");
-      steps.push(`${stepN++}. Failing checks:\n${checkList}\nFix them directly on the PR branch (fetch check logs via the API as needed), push incrementally. RE-VERIFY the live check state FIRST — an earlier wake may already have fixed what this event reports; if everything is green already, confirm that in one short comment and stop without further work.`);
+      steps.push(`${stepN++}. Failing checks:\n${checkList}\nFix them directly on the PR branch (fetch check logs via the API as needed), push incrementally WITH the CI-hold marker on every intermediate commit (see CI-hold push discipline below). RE-VERIFY the live check state FIRST — an earlier wake may already have fixed what this event reports; if everything is green already, confirm that in one short comment and stop without further work.`);
     }
     const body =
       // Push/status rules are appended below the body (owner policy 2026-11-07).
@@ -2116,7 +2168,7 @@ Check states: read the mirror cache (see AGENTS.md), do not poll gh for check st
       `\nWhen done, reply with a 七问 summary covering everything you did this run.\n` +
       `This is an auto-fix lane: attempt ${attempts + 1}/${cap}. Rules: small mechanical fixes only; when something needs a design decision, NEVER open a NEW issue — post a comment here whose first line is "🔶 需要决策" listing options A/B/C + recommendation + default-if-undecided, apply the needs-decision label via add-label.sh (workdir-root tools/ dir, see AGENTS.md §需要人工决策时), and stop (owner policy 2026-11-01). ` +
       `Authorization checkpoints are NOT yours to satisfy: if a gate blocks you (kernel-guard on kernel/ diffs or any owner-approval guard), NEVER edit the PR body to add a declaration UNLESS the gated diff is a mechanical kernel bug YOU fixed yourself (owner policy 2026-11-06 exemption — then adding ONLY the \`kernel-change:\` line plus your in-thread report is permitted; no other body edits, ever) — otherwise post a "🔶 需要决策" comment requesting the owner's explicit authorization citing the PR number and the exact gated diff, apply the needs-decision label, then stop touching that PR (owner policy 2026-11-01, superseding 2026-10-26). ` +
-      `Check states come from the mirror cache: curl -s -H "Authorization: token $(grep ^GITEA_TOKEN= /var/lib/ework-daemon/share/ework-daemon/.env | cut -d= -f2)" "http://127.0.0.1:3002/api/v1/upstream-checks?owner=<owner>&repo=<repo>&number=<PR>" (refreshed by the mirror poller ~60s). NEVER gh-poll check states — the shared GitHub PAT budget exhausts (owner policy 2026-10-27); gh is only for git push/PR operations.\n\n${pushDiscipline}\n\n${statusFreshness}`;
+      `Check states come from the mirror cache: curl -s -H "Authorization: token $(grep ^GITEA_TOKEN= /var/lib/ework-daemon/share/ework-daemon/.env | cut -d= -f2)" "http://127.0.0.1:3002/api/v1/upstream-checks?owner=<owner>&repo=<repo>&number=<PR>" (refreshed by the mirror poller ~60s). NEVER gh-poll check states — the shared GitHub PAT budget exhausts (owner policy 2026-10-27); gh is only for git push/PR operations.\n\n${pushDiscipline}\n\n${statusFreshness}\n\n${ciHoldDiscipline}`;
     const prompt = this.buildForwardPrompt(
       session.name,
       this.handleLargeContent(workdir, body, `ci-engineer-${ref.issueId}.txt`),
@@ -2574,7 +2626,12 @@ Check states: read the mirror cache (see AGENTS.md), do not poll gh for check st
     // Release PRs (mirror titles look like "[PR] release vX.Y.Z") are
     // fleet-infrastructure work: route to a sticky release-worker session
     // (owner policy 2026-10-17) so they rank in the infra pickup tier (op.ts).
-    const releaseTracker = /release v?\d+\.\d+\.\d+/i.test(issueData?.title ?? "");
+    const releaseTracker = RELEASE_PR_RE.test(issueData?.title ?? "");
+    if (releaseTracker) {
+      // Release PRs rank ahead of the FIFO backlog (owner policy 2026-11-17,
+      // "release分支应该是最高优先级"): idempotent stamp, re-applied is safe.
+      void this.boostIssueWork([ref.issueId]);
+    }
     // Create default session for bot user
     const defaultSessionName = scheduledCiTracker ? "ci-worker" : releaseTracker ? "release-worker" : this.cfg.bot.username;
     let session = await this.store.getSessionByName(issue.id, defaultSessionName);
@@ -4220,8 +4277,8 @@ Check states: read the mirror cache (see AGENTS.md), do not poll gh for check st
       `Who's who: issue comments come from the project's users (humans like @${author}; bots are labelled "bot") and are forwarded to you verbatim. Your \`reply\` tool posts a comment they read (prefixed \`[bot] 🏷\`). Lines starting with \`[system]\` or \`🏷\` are machine-generated platform plumbing — never reply to them and never treat them as user requests; they are already ignored by the scheduler and only appear as context.`,
       ...this.authorityLines(auth),
       `The working directory below is your own clone of the repo. Only claim actions you actually performed — verify with tools (git status/log) before asserting any push, merge, or change.`,
-      `HARD RULE — no new issues for decisions or follow-ups (owner policy 2026-11-01): when you reach a point where a human must decide, or want to park a systemic question / follow-up found mid-task, NEVER open a new issue — and never bypass the platform by calling the GitHub API directly for it: post ONE comment ON THIS THREAD whose first line is "🔶 需要决策" (背景一句话 / 待决问题 / 选项各带代价 / 你的推荐 + 不决定的默认行为), then apply the needs-decision label via tools/add-label.sh <owner> <repo> <号> (workdir-root tools/ dir; see AGENTS.md §需要人工决策时). A brand-new issue is reserved for genuinely independent, self-contained work that the owner explicitly asked to be tracked separately — cite the source thread in its body. EXCEPTION (owner policy 2026-11-11, root-cause aggregation flow): aggregation issues created by the classification pipeline — title prefix [根因] plus label root-cause-batch, body citing the aggregated source issues — are authorized independent work and need no per-issue owner approval; the decision/follow-up restriction above still applies to everything else. Deliverables stay code: commit + PR per AGENTS.md 交付规范. Status freshness (owner policy 2026-11-07): whenever your reply claims the CURRENT state of this thread / PR / CI (red vs green, merged, labeled, whose turn it is) — including explaining why something waits — verify it LIVE first using the recent thread comments plus the mirror/API sources available to you; earlier comments, from other bots AND from your own older runs, may describe a state that has since changed, and answering from that memory is exactly how threads get contradictory replies across sessions; if you could not verify it live, say so instead of asserting it. Only claim actions YOU actually performed. ${this.replyLanguageRule}`,
-      `HARD RULE — one fix PR per thread; GitHub numbers outside the mirror (owner policy 2026-11-05, per e-work#44 plan): before opening any fix branch/PR for this thread, list open [PR] rows (curl -s -H "Authorization: token $GITEA_TOKEN" "$GITEA_URL/api/v1/issues?owner=<owner>&repo=<repo>&state=open" | jq -r '.issues[] | select(.title|startswith("[PR]")) | (.number|tostring) + " " + .title'); if one already targets this same thread/topic, ADD your commits to that existing branch/PR instead of opening a parallel second one — two open PRs fixing one thread is how merges start stepping on each other. In everything that leaves the mirror (commit messages, PR title/body, branch names, cross-references) use ONLY GitHub numbers: for this task that number is stated in the identity note at the top of this prompt; for any OTHER number you want to cite, first run gh api repos/<owner>/<repo>/issues/<N> --jq .title and confirm its GitHub title actually matches your topic before using it. Never write an internal mirror number into commit/PR/branch artifacts. HARD RULE — every PR you open gets its labels BY YOU before delivery, judged on the PR's OWN diff (owner policy 2026-11-07): run gh pr edit <N> --add-label <labels> and pick from the repo's own label set (fetch once: gh api repos/<owner>/<repo>/labels --paginate). Minimum bar: one category label (bug / enhancement / documentation / …) AND the priority label per the repo AGENTS.md triage scale (p1/p2/p3) — decide it from what THIS PR changes, never inherit or copy the source issue's labels as a substitute, and never open an agent PR unlabeled ('the mirror thread has no labels' / 'the flaw lives upstream' are not reasons): an agent PR without independent labels is incomplete delivery. HARD RULE — no source-issue rename or relabel (owner policy 2026-11-12; incident 2026-11-12: a worker bilingualized a maintenance-managed aggregation issue's title, the maintenance script matched issues by title and created 20 duplicates in 3 hours): NEVER rename, relabel, close, edit, or otherwise mutate the SOURCE issue/PR this task points at — not to translate or bilingualize its title, not to fix its labels, not to tidy it. Its title, labels and state are owned by its author and by automation that may match on them; your deliverables are your OWN reply comment, your commits, and your OWN new PRs only. Wanting to improve the source issue's wording is a suggestion for a comment, never a direct edit.`,
+      `HARD RULE — 顺手修 or 顺手提, no third option (owner policy 2026-11-17, supersedes the 2026-11-01 "never open new issues" ban): every problem you meet along the way must end in EXACTLY one of two ways. (1) 顺手修 — if it can be fixed right now and is small/mechanical (no design or product decision required), fix it ON THE SPOT even if it is only tangentially related to this thread; ship it as part of this delivery (own commit, clear subject) and list the extra fix(es) with commit hashes in your reply. (2) 顺提 (drive-by filing) — if it cannot be fixed on the spot (needs a decision, design discussion, or real investigation), open a NEW issue ON THE SPOT: title prefix [Drive-by], body = found-in (this thread/PR number, one line) + symptom/trigger (one line) + either the decision options (each with its cost + your recommendation) or the proposed fix + what is blocking it; and never bypass the platform by calling the GitHub API directly for it. The ONLY supported creation endpoint: TOK=$(grep ^GITEA_TOKEN= /var/lib/ework-daemon/share/ework-daemon/.env | cut -d= -f2); curl -s -X POST -H "Authorization: token $TOK" -H 'Content-Type: application/json' 'http://127.0.0.1:3002/api/v1/repos/<owner>/<repo>/issues' -d '{"title":"[Drive-by] …","body":"…"}' — the JSON response carries the new mirror number; build the payload from the REAL content with proper escaping. HARD clause — NO probe/test/placeholder issues (owner policy 2026-11-17; 14 such garbage issues sat in the queue 2026-08-26..2026-11-17, each auto-picked by a fresh worker within a second and each burning a real ~15-minute session): never create a "probe" / "delete me" / placeholder issue to learn the endpoint or check permissions — the endpoint above IS documented; every issue you create must be the finished, complete filing in its FIRST call; if the call errors, fix the call and retry with the SAME real content, and report the failure in your reply — do not file garbage and explain it later. (3) There is NO third option: silently dropping it, "will handle later", "not this thread's job", or leaving it only as a remark inside your reply all count as undelivered work. A decision that BLOCKS THIS thread's own progress still goes in-thread: ONE comment whose first line is "🔶 需要决策" (背景一句话 / 待决问题 / 选项各带代价 / 你的推荐 + 不决定的默认行为), then apply the needs-decision label via tools/add-label.sh <owner> <repo> <号> (workdir-root tools/ dir; see AGENTS.md §需要人工决策时). EXCEPTION (owner policy 2026-11-11, root-cause aggregation flow): aggregation issues created by the classification pipeline — title prefix [根因] plus label root-cause-batch, body citing the aggregated source issues — are authorized independent work and need no per-issue owner approval; the decision/follow-up restriction above still applies to everything else. Deliverables stay code: commit + PR per AGENTS.md 交付规范. Status freshness (owner policy 2026-11-07): whenever your reply claims the CURRENT state of this thread / PR / CI (red vs green, merged, labeled, whose turn it is) — including explaining why something waits — verify it LIVE first using the recent thread comments plus the mirror/API sources available to you; earlier comments, from other bots AND from your own older runs, may describe a state that has since changed, and answering from that memory is exactly how threads get contradictory replies across sessions; if you could not verify it live, say so instead of asserting it. Only claim actions YOU actually performed. ${this.replyLanguageRule}`,
+      `HARD RULE — one fix PR per thread; GitHub numbers outside the mirror (owner policy 2026-11-05, per e-work#44 plan): before opening any fix branch/PR for this thread, list open [PR] rows (curl -s -H "Authorization: token $GITEA_TOKEN" "$GITEA_URL/api/v1/issues?owner=<owner>&repo=<repo>&state=open" | jq -r '.issues[] | select(.title|startswith("[PR]")) | (.number|tostring) + " " + .title'); if one already targets this same thread/topic, ADD your commits to that existing branch/PR instead of opening a parallel second one — two open PRs fixing one thread is how merges start stepping on each other. In everything that leaves the mirror (commit messages, PR title/body, branch names, cross-references) use ONLY GitHub numbers: for this task that number is stated in the identity note at the top of this prompt; for any OTHER number you want to cite, first run gh api repos/<owner>/<repo>/issues/<N> --jq .title and confirm its GitHub title actually matches your topic before using it. Never write an internal mirror number into commit/PR/branch artifacts. HARD RULE — every PR you open gets its labels BY YOU before delivery, judged on the PR's OWN diff (owner policy 2026-11-07): run gh pr edit <N> --add-label <labels> and pick from the repo's own label set (fetch once: gh api repos/<owner>/<repo>/labels --paginate). Minimum bar: one category label (bug / enhancement / documentation / …) AND the priority label per the repo AGENTS.md triage scale (p1/p2/p3) — decide it from what THIS PR changes, never inherit or copy the source issue's labels as a substitute, and never open an agent PR unlabeled ('the mirror thread has no labels' / 'the flaw lives upstream' are not reasons): an agent PR without independent labels is incomplete delivery. HARD RULE — source issue: LABEL IT ON PICKUP, then never mutate the rest (owner policy 2026-11-17, refines 2026-11-12 — the 11-12 incident was a worker BILINGUALIZING a maintenance-managed title; the ban is on title/state mutation, NOT on labeling): the moment you pick up an issue, apply its triage labels per the repo AGENTS.md (e.g. priority p1/p2/p3 + host-lane + scope/* where the repo defines them) via tools/add-label.sh or the API — ADD labels only, never remove or reorder existing ones; an unlabeled pickup is an incomplete pickup. Still NEVER rename the source issue/PR title, close it, or edit its body — titles and state are owned by the author and by automation that may match on them (renaming is a 20-duplicates-in-3-hours incident class); your other deliverables are your OWN reply comment, your commits, and your OWN new PRs. Wanting to improve the source issue's wording is a suggestion for a comment, never a direct edit.`,
       ``,
       `A new issue needs your attention:`,
       `- Issue: "${title}" (${instructions.issueRef})`,
@@ -4237,6 +4294,11 @@ Check states: read the mirror cache (see AGENTS.md), do not poll gh for check st
       `If it's empty, clone the repo: \`${instructions.clone}\``,
       ``,
       `Read the issue, work on it, and reply via the \`reply\` tool — every reply starts with \`[bot] 🏷\`. Post the reply as soon as possible, then continue working if needed.`,
+      // 8-question contract must be in the INITIAL prompt too (owner 2026-11-13):
+      // [根因]/[Root Cause] aggregation tickets are dispatched by issue_opened —
+      // the forward/nudge-only injection meant the worker's main run never saw
+      // the verdict format (2026-11-12: RC threads answered with a bare 结论).
+      this.rcEightQuestionRule(title),
     ].filter(Boolean).join("\n");
   }
 
@@ -4287,7 +4349,7 @@ Check states: read the mirror cache (see AGENTS.md), do not poll gh for check st
 
   /** 8-question contract, active only on [根因]/[Root Cause] threads (owner policy 2026-11-12). */
   private rcEightQuestionRule(issueTitle?: string): string {
-    return /^\[(根因|Root Cause)\]/i.test(issueTitle ?? "") ? RC_EIGHT_QUESTION_RULE : "";
+    return eightQuestionRuleFor(issueTitle);
   }
 
   // Suppression set (owner policy 2026-11-12, "被纳入的机器人自动停止"): the
@@ -4356,6 +4418,19 @@ Check states: read the mirror cache (see AGENTS.md), do not poll gh for check st
       log.info(`engine: stop-work — ${issues} issue(s), ${killed} session(s) killed, ${superseded} message(s) superseded`);
     }
     return { issues, killed, superseded };
+  }
+
+  /** Mark mirror issues top-of-queue for the global drain (owner policy
+   *  2026-11-12: root-cause aggregation issues run ahead of the FIFO
+   *  backlog). Idempotent stamp — the classifier board re-applies the
+   *  current set every round; a stale flag is harmless (a closed issue
+   *  holds no pending messages). */
+  async boostIssueWork(mirrorIssueIds: string[]): Promise<{ issues: number }> {
+    const set = await this.store.setIssueDispatchPriority(mirrorIssueIds, 1);
+    if (set > 0) {
+      log.info(`engine: boost — ${set} issue(s) marked top-of-queue`);
+    }
+    return { issues: set };
   }
 
   private buildForwardPrompt(
@@ -4434,25 +4509,6 @@ Check states: read the mirror cache (see AGENTS.md), do not poll gh for check st
       `- 如果您已经有阶段性成果（哪怕未完全验证），请立刻先用 \`reply\` 发出当前结论（已完成什么、验证到什么程度、剩余风险），再继续工作——不要在没有回复的情况下反复循环（owner policy 2026-11-10）。`,
       `- 如果您是因为某些原因中断而不需要向用户汇报中间结果，请继续您未完成的工作。`,
       `- 如果您因为某些不确定，必须向用户请教，请务必向用户汇报后再继续。`,
-      ``,
-      `使用 \`reply\` 工具向 ${instructions.issueRef} 给出回复（以 \`[bot]\` 开头）。其他方式的回复会被忽略。`,
-    ].join("\n");
-  }
-
-  private buildStuckNudgePrompt(
-    session: OpSession,
-    issue: Issue,
-    instructions: { issueRef: string },
-    stuckMinutes: number
-  ): string {
-    return [
-      `[SYSTEM] 检测到您的进程已经卡住 ${stuckMinutes} 分钟没有输出了，已经被强制重启。`,
-      ``,
-      `可能的原因：等待输入、死循环、网络请求挂起、长时间无响应的工具调用等。`,
-      ``,
-      `- 如果您之前的工作有阶段性成果，请立即向用户汇报当前进度和遇到的问题。`,
-      `- 如果您遇到了阻塞（权限不足、依赖缺失、不确定的方向等），请向用户说明并请求指导。`,
-      `- 如果您可以继续，请避开导致卡住的操作，换一种方式继续工作。`,
       ``,
       `使用 \`reply\` 工具向 ${instructions.issueRef} 给出回复（以 \`[bot]\` 开头）。其他方式的回复会被忽略。`,
     ].join("\n");
@@ -4837,6 +4893,19 @@ Check states: read the mirror cache (see AGENTS.md), do not poll gh for check st
     }
     for (const msg of stranded) {
       if (this.destroyed) return;
+      // Stuck-backoff hold (2026-11-14): a just-killed session's message rides
+      // retry_after — waiting it out is the whole point of the backoff. The
+      // row field is authoritative once set; the in-memory map only bridges
+      // the (rare) window where the hold write raced the park's
+      // retry_after=NULL clear, so a row that carries its own retry_after
+      // must never be shadowed by a stale map entry.
+      const memHold = msg.retryAfter ? undefined : this.stuckBackoffHolds.get(msg.id);
+      if (memHold) {
+        if (new Date(memHold).getTime() > Date.now()) continue;
+        this.stuckBackoffHolds.delete(msg.id); // pruned once lapsed
+        await this.store.setRetryAfter(msg.id, null).catch(() => {});
+      }
+      if (msg.retryAfter && msg.retryAfter.getTime() > Date.now()) continue;
       const session = await this.store.getSession(msg.sessionId);
       if (!session) continue;
       const issue = await this.store.getIssue(session.issueId);
@@ -5134,8 +5203,17 @@ Check states: read the mirror cache (see AGENTS.md), do not poll gh for check st
 
           const stuckNudgeRound = this.stuckNudgeRounds.get(k) ?? 0;
           if (stuckNudgeRound < this.maxStuckNudges) {
-            log.warn(`engine: stuck — no output for ${minutes}min on ${k}, killing + sending stuck nudge (round ${stuckNudgeRound + 1}/${this.maxStuckNudges})`);
-            await tracker.createComment(ref, `[system] ⏰ **${session.name}** no output for ${minutes} min, restarting...`).catch(
+            // Congestion backoff (2026-11-14): compute the hold BEFORE killing
+            // so the comment can state it; the parked message (finishRun flips
+            // it to 'interrupted') rides retry_after and the stranded sweep
+            // waits it out — no immediate re-dispatch, no nudge message.
+            const stuckKills = (this.stuckKillCount.get(k) ?? 0) + 1;
+            const backoffMs = Math.min(Engine.STUCK_BACKOFF_BASE_MS * 2 ** (stuckKills - 1), Engine.STUCK_BACKOFF_MAX_MS);
+            const backoffMin = Math.round(backoffMs / 60000);
+
+            log.warn(`engine: stuck — no output for ${minutes}min on ${k}, killing + ~${backoffMin}min backoff (kill #${stuckKills}/${this.maxStuckNudges})`);
+            const heldMsgId = this.currentMessage.get(k);
+            await tracker.createComment(ref, `[system] ⏰ **${session.name}** no output for ${minutes} min — restarting in ~${backoffMin} min (congestion backoff, 第 ${stuckKills} 次无输出重启)`).catch(
               err => log.error(`engine: stuck-nudge comment failed for ${k}:`, (err as Error).message)
             );
 
@@ -5148,26 +5226,61 @@ Check states: read the mirror cache (see AGENTS.md), do not poll gh for check st
             }
 
             // A stuck hang is the dead-provider signature: open the circuit so
-            // the pool stops picking it, and leave the nudge unpinned so the
+            // the pool stops picking it, and leave the model unpinned so the
             // re-spawn re-picks from healthy models instead of re-pinning the
             // one that just hung (dsh#133 flash-zombie family).
             const stuckModel = this.currentModel.get(k);
             if (stuckModel) this.modelCircuits.set(stuckModel, Date.now() + this.cfg.opencode.modelCooldownMs);
             this.currentModel.delete(k);
             this.stuckNudgeRounds.set(k, stuckNudgeRound + 1);
-            this.stuckKillCount.set(k, (this.stuckKillCount.get(k) ?? 0) + 1);
+            this.stuckKillCount.set(k, stuckKills);
 
-            const instructions = tracker.getTrackerInstructions(ref);
-            const nudgePrompt = this.buildStuckNudgePrompt(session, issue, instructions, minutes);
-            const nudgeMsg = await this.store.createMessage(session.id, nudgePrompt, undefined, undefined, this.currentModel.get(k));
-            await this.dequeueOrIdle(k, session, issue, nudgeMsg);
+            // Arm the backoff hold on the parked message (execProcess's
+            // process-replaced path settles it 'interrupted' a tick later; a
+            // daemon death in that gap costs one fast retry at worst — the
+            // next kill re-arms with a larger hold). The stranded sweep
+            // resurrects it once the hold expires: no nudge message, no
+            // immediate re-dispatch.
+            if (heldMsgId) {
+              const holdIso = new Date(Date.now() + backoffMs).toISOString();
+              this.stuckBackoffHolds.set(heldMsgId, holdIso);
+              // Arm the hold ONLY after the park lands: forceStop's execProcess
+              // continuation settles the row 'interrupted' a tick later, and
+              // that status flip (updateMessageStatus) CLEARS retry_after —
+              // breaking on "not running/pending" is too early (a 'failed'
+              // row from forceStop's own message sweep passes it while the
+              // park is still in flight, and the park then wipes the hold).
+              // status === 'interrupted' is the terminal state of that same
+              // UPDATE, so it is safe to write immediately after observing it.
+              for (let i = 0; i < 80; i++) {
+                const row = await this.store.getMessage(heldMsgId).catch(() => undefined);
+                if (row && row.status === "interrupted") break;
+                await new Promise((r) => setTimeout(r, 150));
+              }
+              await this.store.setRetryAfter(heldMsgId, holdIso).catch(() => {});
+              log.info(`engine: stuck-backoff hold on msg ${heldMsgId.slice(0, 8)} until ${holdIso}`);
+            }
           } else {
             log.warn(`engine: stuck for ${minutes}min on ${k}, stuck nudge exhausted (${stuckNudgeRound}/${this.maxStuckNudges}), giving up`);
+            const heldMsgId = this.currentMessage.get(k);
             await tracker.createComment(ref, `[system] ⛔ **${session.name}** stuck for ${minutes} min, gave up after ${this.maxStuckNudges} restart(s).`).catch(
               err => log.error(`engine: stuck-giveup comment failed for ${k}:`, (err as Error).message)
             );
             if (this.processes.get(k)) {
               await this.forceStop(k);
+            }
+            // Flat 2h cool-off before the stranded sweep may try again —
+            // give-up must mean "stop hammering", not "retry in seconds".
+            if (heldMsgId) {
+              const holdIso = new Date(Date.now() + Engine.STUCK_GIVEUP_HOLD_MS).toISOString();
+              this.stuckBackoffHolds.set(heldMsgId, holdIso);
+              for (let i = 0; i < 80; i++) {
+                const row = await this.store.getMessage(heldMsgId).catch(() => undefined);
+                if (row && row.status === "interrupted") break;
+                await new Promise((r) => setTimeout(r, 150));
+              }
+              await this.store.setRetryAfter(heldMsgId, holdIso).catch(() => {});
+              log.info(`engine: stuck-giveup hold on msg ${heldMsgId.slice(0, 8)} until ${holdIso}`);
             }
             this.stuckNudgeRounds.delete(k);
             this.stuckKillCount.set(k, (this.stuckKillCount.get(k) ?? 0) + 1);
@@ -5352,12 +5465,25 @@ Check states: read the mirror cache (see AGENTS.md), do not poll gh for check st
       // design, and nothing else repaired the stale comment). Close it with
       // a terminal interrupted marker here; the requeued run opens a fresh
       // progress comment on its next observer tick.
+      // Read the thread BEFORE mutating the ⏳ progress comment: its current
+      // body is the evidence for whether the run was still in flight when the
+      // daemon died (a "⏳ … processing" body means mid-task bot comments are
+      // NOT deliveries — the 2026-11-17 billion-context#7059 false-done, where
+      // an in-flight run's 查重 comment was mistaken for the final reply and
+      // the backfill work was silently dropped).
+      const ref = this.sessionToRef(session, issue);
+      const tracker = this.getTracker(issue.trackerType);
+      const comments = await tracker.listComments(ref).catch((): TrackerComment[] => []);
+
       const staleProgressId = this.progressCommentId.get(k);
+      const progressWasOpen = Boolean(
+        staleProgressId &&
+        comments.find((c) => c.id === staleProgressId)?.body &&
+        progressStillOpen(comments.find((c) => c.id === staleProgressId)!.body)
+      );
       if (msgs.some(m => m.status === "running") && staleProgressId) {
-        const staleRef = this.sessionToRef(session, issue);
-        const staleTracker = this.getTracker(issue.trackerType);
-        await staleTracker.editComment(
-          staleRef, staleProgressId,
+        await tracker.editComment(
+          ref, staleProgressId,
           `[system] 🏷 ⚡ **${session.name}** interrupted (daemon restart) — auto-retry scheduled`
         ).catch(err => log.warn(`engine: recover — failed to close stale progress comment for ${k}: ${(err as Error).message}`));
         this.progressCommentId.delete(k);
@@ -5367,12 +5493,19 @@ Check states: read the mirror cache (see AGENTS.md), do not poll gh for check st
 
       // Strict recovery-time delivery check (ework#9 spec item 3): only a bot
       // reply posted AFTER this message's promptTime — and not in-progress
-      // wording ("working on it…") — counts as delivery. When unsure, requeue:
+      // wording ("working on it…") — counts as delivery. Two refinements:
+      // (a) the baseline is the LATEST in-flight message (a nudge chain
+      // re-executes as a new message; bot comments from the superseded run
+      // predate it and must not count as its delivery), and (b) while the ⏳
+      // progress comment still says "processing", every bot comment is
+      // mid-task output, never the final reply. When unsure, requeue:
       // duplicate-run cost < lost-work cost.
-      const ref = this.sessionToRef(session, issue);
-      const tracker = this.getTracker(issue.trackerType);
-      const comments = await tracker.listComments(ref).catch((): TrackerComment[] => []);
-      if (hasRecoveryDelivery(comments, (a) => tracker.isBotUser(a), first.createdAt)) {
+      const lastInFlight = msgs
+        .filter((m) => m.status !== "done")
+        .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime()).at(-1) ?? first;
+      if (progressWasOpen) {
+        log.warn(`engine: recover — msg ${first.id.slice(0, 8)} for ${k} — ⏳ progress comment still in flight at daemon death; mid-task bot comments are NOT deliveries, requeueing (never false-done)`);
+      } else if (hasRecoveryDelivery(comments, (a) => tracker.isBotUser(a), lastInFlight.createdAt)) {
         log.info(`engine: recovered msg ${first.id.slice(0, 8)} for ${k} — post-prompt delivery reply detected, marking done`);
         await this.store.updateMessageStatus(first.id, "done");
         void this.scheduleCiVerify(first); // audit RC3
