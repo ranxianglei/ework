@@ -752,23 +752,4 @@ function relTimeMs(ms: number): string {
   return new Date(ms).toISOString().slice(0, 10);
 }
 
-// Hub page for /sessions/web: the opencode2 server's web UI wants the pair
-// link pasted into its connect page (opening the pair URL directly only
-// returns a JSON token), so give users the open-button plus a copyable,
-// still-fresh pair link instead of redirecting at the raw endpoint.
-export function openCodeWebHub(serverUrl: string, pairUrl: string | null): string {
-  const pairBlock = pairUrl
-    ? `<p class="hint">首次连接:复制下面的配对链接,粘贴到 Web UI 连接页的「配对链接」输入框(也可在连接页扫码)。链接 5 分钟内有效,过期后刷新本页重新生成:</p>
-  <input readonly value="${escapeHtml(pairUrl)}" style="width:100%;box-sizing:border-box;background:#0d1117;color:#79c0ff;border:1px solid #30363d;border-radius:6px;padding:.6rem;font-size:12.5px" />`
-    : `<p class="hint">打开后将弹出认证框,输入 opencode server 的密码登录。</p>`;
-  return `<!doctype html><html lang="zh"><head><meta charset="utf-8"><title>OpenCode Server Web</title>
-  <style>body{font-family:system-ui,sans-serif;background:#1b1b1b;color:#e6e6e6;display:flex;align-items:center;justify-content:center;height:100vh;margin:0}
-  .box{max-width:640px;padding:2rem}h1{font-size:18px;margin:0 0 1rem}a.btn{display:inline-block;background:#238636;color:#fff;text-decoration:none;padding:.7rem 1.4rem;border-radius:8px;font-size:15px}
-  .hint{color:#9e9e9e;font-size:13px;line-height:1.7;margin:1.4rem 0 .5rem}</style>
-  </head><body><div class="box"><h1>🌐 OpenCode Server Web</h1>
-  <a class="btn" href="${escapeHtml(serverUrl)}" target="_blank" rel="noopener">打开 OpenCode Web UI</a>
-  ${pairBlock}
-  </div></body></html>`;
-}
-
 export { LIST_LIMIT };
