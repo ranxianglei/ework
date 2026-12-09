@@ -377,4 +377,61 @@
     }
   });
   mo.observe(list, { childList: true });
+
+  // ---- Composer: send a prompt into a live opencode2 session ----
+  // POSTs to the ework web route (same session cookie as the page — no separate
+  // port/auth); the daemon forwards it to the opencode server. The reply arrives
+  // through the existing follow poll. Hidden for v1/pi sessions (no form).
+  const composerForm = document.getElementById("composerForm");
+  if (composerForm) {
+    const input = document.getElementById("composerInput");
+    const sendBtn = document.getElementById("composerSend");
+    const statusEl = document.getElementById("composerStatus");
+    const setStatus = (t, isErr) => {
+      if (!statusEl) return;
+      statusEl.textContent = t;
+      statusEl.style.color = isErr ? "#e05252" : "";
+    };
+    let sending = false;
+    const submit = async () => {
+      const text = (input && input.value ? input.value : "").trim();
+      if (!text || sending || !sendBtn) return;
+      sending = true;
+      sendBtn.disabled = true;
+      setStatus("发送中…");
+      try {
+        const res = await fetch(`/sessions/${encodeURIComponent(sid)}/prompt`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "Accept": "application/json" },
+          body: JSON.stringify({ text }),
+        });
+        let j = null;
+        try { j = await res.json(); } catch { /* non-JSON error page */ }
+        if (!res.ok || !j || j.ok !== true) {
+          throw new Error((j && (j.error || j.message)) || `HTTP ${res.status}`);
+        }
+        input.value = "";
+        setStatus("✅ 已发送,回复将出现在下方");
+        // Make sure the reply streams in: turn follow on if it was off.
+        if (!timer) btn.click();
+        // Jump where the new message will land (desc=newest top, asc=bottom).
+        if (desc) window.scrollTo({ top: 0, behavior: "smooth" });
+        else window.scrollTo({ top: document.body.scrollHeight, behavior: "smooth" });
+        // Fetch the echoed user message quickly instead of waiting a full interval.
+        setTimeout(() => { poll(); }, 600);
+      } catch (e) {
+        setStatus(`发送失败:${e && e.message ? e.message : e}`, true);
+      } finally {
+        sending = false;
+        sendBtn.disabled = false;
+        if (input) input.focus();
+      }
+    };
+    composerForm.addEventListener("submit", (e) => { e.preventDefault(); submit(); });
+    if (input) {
+      input.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); submit(); }
+      });
+    }
+  }
 })();

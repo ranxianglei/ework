@@ -26,7 +26,7 @@ import { buildTtsBackendsPage } from "./views/ttsBackends";
 import { buildMePage, buildAdminUsersPage } from "./views/users";
 import { buildTokensPage, buildTokenCreatedPage } from "./views/tokens";
 import { buildAdminTokensPage } from "./views/adminTokens";
-import { buildSessionList, buildSessionView, renderNewMessages, renderBatchHTML, openCodeWebHub } from "./views/sessionLog";
+import { buildSessionList, buildSessionView, renderNewMessages, renderBatchHTML } from "./views/sessionLog";
 import { buildFileView, FileViewError, readFileSince, serveRawFile } from "./fileview";
 import { translateText, translateTextStream, TranslateError } from "./translate";
 import { rateLimit, clearRateLimit } from "./ratelimit";
@@ -868,20 +868,31 @@ async function handle(req: Request, url: URL, ip: string, ctx: { authed: boolean
     }
   }
 
-  // One-click entry into the opencode2 server's own web UI (live chat view).
-  // The daemon mints a fresh single-use pair code per click. Opening the pair
-  // URL directly only returns a JSON token — the server's web UI expects the
-  // link pasted into its connect page — so render a hub page with the open
-  // button plus a copyable pair link instead of redirecting at the endpoint.
-  if (url.pathname === "/sessions/web" && req.method === "GET") {
+  // Send a user message into a live v2 session (opencode2 runtime) — the
+  // real-time interaction entry. The session page's composer POSTs here; the
+  // daemon forwards to the opencode server, which starts/steers the agent, and
+  // the page's existing /api/sessions/:id/since poll renders the reply. Same
+  // ework session cookie as the page itself — no separate port or auth.
+  const promptMatch = url.pathname.match(/^\/sessions\/([A-Za-z0-9_-]+)\/prompt$/);
+  if (promptMatch && req.method === "POST") {
+    const sid = promptMatch[1]!;
+    let body: unknown;
     try {
-      const entry = await opencode.webEntry();
-      if (!entry) {
-        return html(errorPage("404", "未配置 opencode2 server:当前 daemon 未运行 opencode2 runtime(WORK_RUNTIME=opencode2)"), 404);
-      }
-      return html(openCodeWebHub(entry.serverUrl, entry.pairUrl));
+      body = await req.json();
+    } catch {
+      return json({ error: "invalid JSON body" }, 400);
+    }
+    const text =
+      body && typeof body === "object" && typeof (body as Record<string, unknown>).text === "string"
+        ? ((body as Record<string, unknown>).text as string)
+        : "";
+    if (!text.trim()) return json({ error: "empty prompt" }, 400);
+    try {
+      const result = await opencode.sendPrompt(sid, text);
+      return json({ ok: true, ...result });
     } catch (e) {
-      return html(errorPage("打开失败", errMsg(e)), 502);
+      const status = e instanceof OpencodeError ? e.status : 502;
+      return json({ error: e instanceof Error ? e.message : "prompt failed" }, status);
     }
   }
 

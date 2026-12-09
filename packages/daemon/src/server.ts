@@ -214,6 +214,34 @@ export function createServer(
       }
     }
 
+    // Send a user message into a live v2 session so the conversation reacts in
+    // real time (opencode2 server starts/steers the agent; the web session page
+    // picks up the reply via its /since poll). v1 has no live-session API.
+    const ocPromptMatch = pathname.match(/^\/api\/opencode\/sessions\/([A-Za-z0-9_-]+)\/prompt$/);
+    if (ocPromptMatch && req.method === "POST") {
+      if (!(reader instanceof ServerOpencodeReader)) {
+        return json({ error: "live prompt requires the opencode2 runtime" }, 404);
+      }
+      let body: unknown;
+      try {
+        body = await req.json();
+      } catch {
+        return json({ error: "invalid JSON body" }, 400);
+      }
+      const text =
+        body && typeof body === "object" && typeof (body as Record<string, unknown>).text === "string"
+          ? ((body as Record<string, unknown>).text as string)
+          : "";
+      if (!text.trim()) return json({ error: "empty prompt" }, 400);
+      try {
+        const result = await reader.sendPrompt(ocPromptMatch[1]!, text);
+        return json({ ok: true, ...result });
+      } catch (e) {
+        if (e instanceof OpencodeReaderError) return json({ error: e.message }, e.status);
+        return json({ error: "prompt failed" }, 502);
+      }
+    }
+
     if (pathname === "/api/files/list") {
       const filePath = url.searchParams.get("path") ?? "";
       try {

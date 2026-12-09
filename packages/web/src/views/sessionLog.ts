@@ -1,4 +1,4 @@
-import type { OpencodeClientInterface, SessionListItem, SessionExport, SessionMessage, MessagePart, ToolState, WebEntry } from "../opencode";
+import type { OpencodeClientInterface, SessionListItem, SessionExport, SessionMessage, MessagePart, ToolState } from "../opencode";
 import type { SessionDaemonInfo } from "../coordination";
 import { THEME_CSS, escapeHtml, escapeAttr, tabNavHTML } from "../render/layout";
 import { renderMarkdown, linkifySessionIDs, linkifyAbsPaths } from "../render/markdown";
@@ -28,13 +28,6 @@ export async function buildSessionList(
     sessions = sessions.filter((s) => s.title.toLowerCase().includes(needle) || s.id.toLowerCase().includes(needle));
   }
   const rows = sessions.map(sessionRow).join("");
-  // opencode2 server web UI entry (hidden when the daemon runs v1/pi or is
-  // unreachable — webEntry() never throws). The link hits /sessions/web, which
-  // mints a fresh single-use pair code per click.
-  const webEntry = await client.webEntry().catch(() => null);
-  const webEntryLink = webEntry
-    ? `<a href="/sessions/web" target="_blank" rel="noopener" title="在 opencode server 的 web 页面实时交互" style="color:var(--header-text);text-decoration:none;margin-left:auto">🌐 OpenCode Web</a>`
-    : "";
 
   const html = `<!doctype html>
 <html lang="zh"><head><meta charset="utf-8">
@@ -55,7 +48,7 @@ export async function buildSessionList(
 .sd-badge{background:var(--bg);border:1px solid var(--border);border-radius:4px;padding:0 .3rem;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px}
 .empty{padding:2rem;text-align:center;color:var(--text-muted)}
 </style></head><body>
-<header class="nav" style="display:flex;align-items:center;gap:.5rem;padding:.55rem 1rem;background:var(--header-bg);color:var(--header-text);font-size:13px"><a href="/" title="ework 主页" style="color:var(--header-text)">🏠</a><span style="opacity:.8"> · OpenCode 会话 ${sessions.length}</span>${webEntryLink}</header>
+<header class="nav" style="display:flex;align-items:center;gap:.5rem;padding:.55rem 1rem;background:var(--header-bg);color:var(--header-text);font-size:13px"><a href="/" title="ework 主页" style="color:var(--header-text)">🏠</a><span style="opacity:.8"> · OpenCode 会话 ${sessions.length}</span></header>
 ${tabNavHTML("sessions", viewer ? { login: viewer.login, is_admin: viewer.is_admin } : undefined)}
 <form class="sbar" method="get" action="/sessions">
   <input name="q" value="${escapeAttr(q)}" placeholder="按标题或会话 ID 搜索…" autocomplete="off">
@@ -82,10 +75,7 @@ function sessionRow(s: SessionListItem): string {
 
 export async function buildSessionView(client: OpencodeClientInterface, id: string, desc: boolean, collapseLines: number, limit = 30, all = false): Promise<{ html: string }> {
   const data = await client.exportSession(id);
-  // Same entry the list page shows; null when the daemon runs v1/pi (webEntry()
-  // never throws, so this is fire-and-forget safe).
-  const webEntry = await client.webEntry().catch(() => null);
-  return buildSessionViewFromData(data, { desc, collapseLines, limit, all, webEntry });
+  return buildSessionViewFromData(data, { desc, collapseLines, limit, all });
 }
 
 export interface SessionViewOpts {
@@ -93,16 +83,12 @@ export interface SessionViewOpts {
   collapseLines: number;
   limit: number;
   all?: boolean;
-  webEntry?: WebEntry | null;
 }
 
 // Renders any SessionExport — opencode exports and pi-converted transcripts
 // share this path so both viewers stay feature-identical.
 export function buildSessionViewFromData(data: SessionExport, opts: SessionViewOpts): { html: string } {
-  const { desc, collapseLines, limit, all = false, webEntry = null } = opts;
-  const webEntryLink = webEntry
-    ? `<a href="/sessions/web" target="_blank" rel="noopener" title="在 opencode server 的 web 页面实时交互" style="color:var(--header-text);text-decoration:none;margin-left:auto">🌐 OpenCode Web</a>`
-    : "";
+  const { desc, collapseLines, limit, all = false } = opts;
   const info = data.info;
   const title = info.title || info.id;
   const created = info.time.created ? relTimeMs(info.time.created) : "";
@@ -138,6 +124,9 @@ export function buildSessionViewFromData(data: SessionExport, opts: SessionViewO
   const ordAsc = desc ? "" : " on";
   const ordDesc = desc ? " on" : "";
   const followNote = "";
+  // Live chat composer: only opencode2 (v2) sessions can receive prompts —
+  // the daemon forwards them to the opencode server. v1/pi sessions stay read-only.
+  const canChat = info.version === "2";
 
   const html = `<!doctype html>
 <html lang="zh"><head><meta charset="utf-8">
@@ -152,6 +141,13 @@ export function buildSessionViewFromData(data: SessionExport, opts: SessionViewO
 .mbar .ord button{padding:.25rem .55rem;border:1px solid var(--border);border-radius:6px;color:var(--text-muted);background:var(--bg-elev);cursor:pointer;font:inherit}
 .mbar .ord button.on{background:var(--bg-muted);color:var(--text);font-weight:600}
 .mbar .ord button:hover{border-color:var(--accent)}
+.composer{max-width:900px;margin:.5rem auto 0;padding:0 1rem;display:flex;gap:.5rem;align-items:flex-end}
+.composer-input{flex:1;min-height:3.4rem;max-height:14rem;resize:vertical;padding:.55rem .7rem;border:1px solid var(--border);border-radius:8px;background:var(--bg-elev);color:var(--text);font:inherit;font-size:14px;line-height:1.5}
+.composer-input:focus{outline:none;border-color:var(--accent)}
+.composer-send{padding:.6rem 1.2rem;border:1px solid var(--accent);border-radius:8px;background:var(--accent);color:#fff;cursor:pointer;font:inherit;font-size:14px;white-space:nowrap}
+.composer-send:hover{filter:brightness(1.08)}
+.composer-send:disabled{opacity:.55;cursor:default;filter:none}
+.composer-status{max-width:900px;margin:.35rem auto 1.5rem;padding:0 1rem;font-size:12px;color:var(--text-muted);min-height:1.2em}
 .msg-actions{position:absolute;top:.3rem;right:.5rem;display:flex;gap:.3rem;z-index:2}
 .msg-actions .tbtn,.msg-actions .cbtn,.msg-actions .ttsbtn{background:var(--bg-muted);border:1px solid var(--border);border-radius:6px;padding:.15rem .4rem;cursor:pointer;font-size:12px;color:var(--text-muted);line-height:1.4}
 .msg-actions .tbtn:hover,.msg-actions .cbtn:hover,.msg-actions .ttsbtn:hover{border-color:var(--accent);color:var(--accent)}
@@ -244,7 +240,6 @@ export function buildSessionViewFromData(data: SessionExport, opts: SessionViewO
   <a href="/" style="color:var(--header-text)">🏠</a><span style="opacity:.5">/</span>
   <a href="/sessions" style="color:var(--header-text)">会话</a><span style="opacity:.5">/</span>
   <span style="opacity:.85">${escapeHtml(title)}</span>
-  ${webEntryLink}
 </header>
 <div class="meta-bar">
   <h1>${escapeHtml(title)}</h1>
@@ -265,13 +260,18 @@ ${acp && acp.logBlocks.length ? compressionLogHTML(acp.logBlocks, acp.savedToken
 <div class="mbar">
   <button type="button" id="followBtn" class="fbtn" title="自动追加新消息（类似 -f）">🔄 Follow</button>
   <button type="button" id="collapseBtn" class="fbtn" title="一键折叠/展开所有 thinking 和工具输出">📂 展开全部</button>
-  <span style="font-size:12px;color:var(--text-muted)">📖 只读 · 编辑见第二步${followNote ? ` ${followNote}` : ""}</span>
+  <span style="font-size:12px;color:var(--text-muted)">${canChat ? "⌨️ 可直接发消息(实时)" : "📖 只读"}${followNote ? ` ${followNote}` : ""}</span>
   <span class="ord">
     <button type="button" class="ord-btn ${ordAsc}" data-ord="asc">正序</button>
     <button type="button" class="ord-btn ${ordDesc}" data-ord="desc">倒序</button>
   </span>
 </div>
 <main id="mlist"><div id="top"></div>${body || `<div class="empty" style="padding:2rem;text-align:center;color:var(--text-muted)">此会话没有消息</div>`}${moreBar}<div id="bottom"></div></main>
+${canChat ? `<form id="composerForm" class="composer" data-sid="${escapeAttr(info.id)}">
+  <textarea id="composerInput" class="composer-input" rows="2" placeholder="发消息给这个会话…(Enter 发送,Shift+Enter 换行)"></textarea>
+  <button type="submit" id="composerSend" class="composer-send">发送</button>
+</form>
+<div id="composerStatus" class="composer-status" role="status"></div>` : ""}
 <a class="fab fab-top" href="#top" title="回到顶部">↑</a>
 <a class="fab fab-bot" href="#bottom" title="去到底部">↓</a>
 <script type="application/json" id="session-data">${JSON.stringify({ id: info.id, lastCreated, desc })}</script>

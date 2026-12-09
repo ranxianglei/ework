@@ -222,8 +222,11 @@ export class OpencodeClient {
 
   // Local mode has no daemon to ask for a pair code — the v2 web UI entry is
   // a daemon-side feature (and v1 has no server to open at all).
-  async webEntry(): Promise<WebEntry | null> {
-    return null;
+  async sendPrompt(_sessionId: string, _text: string): Promise<SendPromptResult> {
+    // The local client reads the v1 SQLite DB directly; there is no live
+    // session API to push a message into. Live interaction requires the
+    // opencode2 runtime reached through a daemon (WORK_OPENCODE_READER_URL).
+    throw new OpencodeError("live prompt requires the opencode2 runtime", 404);
   }
 
   // Direct read-only DB pass producing the same SessionExport shape as the CLI,
@@ -351,14 +354,15 @@ export interface OpencodeClientInterface {
   exportSession(id: string): Promise<SessionExport>;
   exportSessionRaw(id: string): Promise<string>;
   listModels(): Promise<string[]>;
-  /** One-shot browser access to the opencode2 server web UI, or null when
-   *  the runtime doesn't provide it (v1/pi, daemon unreachable, ...). */
-  webEntry(): Promise<WebEntry | null>;
+  /** Send a user message into a live v2 session so the conversation reacts in
+   *  real time. Throws OpencodeError when the runtime can't do live prompts
+   *  (v1/pi, local DB client) or the send fails. */
+  sendPrompt(sessionId: string, text: string): Promise<SendPromptResult>;
 }
 
-export interface WebEntry {
-  serverUrl: string;
-  pairUrl: string | null;
+export interface SendPromptResult {
+  id: string;
+  sessionID: string;
 }
 
 export class RemoteOpencodeClient implements OpencodeClientInterface {
@@ -397,16 +401,20 @@ export class RemoteOpencodeClient implements OpencodeClientInterface {
     return [];
   }
 
-  async webEntry(): Promise<WebEntry | null> {
-    try {
-      const res = await fetch(`${this.base}/api/opencode/web-entry`);
-      if (!res.ok) return null;
-      const data = (await res.json()) as Partial<WebEntry>;
-      if (!data || typeof data.serverUrl !== "string" || !data.serverUrl) return null;
-      return { serverUrl: data.serverUrl, pairUrl: typeof data.pairUrl === "string" ? data.pairUrl : null };
-    } catch {
-      return null;
+  async sendPrompt(sessionId: string, text: string): Promise<SendPromptResult> {
+    if (!/^[A-Za-z0-9_-]+$/.test(sessionId)) throw new OpencodeError(`bad session id: ${sessionId}`, 400);
+    const res = await fetch(`${this.base}/api/opencode/sessions/${sessionId}/prompt`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text }),
+    });
+    const data = (await res.json().catch(() => null)) as
+      | { ok?: boolean; id?: string; sessionID?: string; error?: string }
+      | null;
+    if (!res.ok) {
+      throw new OpencodeError(data?.error ? String(data.error) : `remote sendPrompt → ${res.status}`, res.status);
     }
+    return { id: data?.id ?? "", sessionID: data?.sessionID ?? sessionId };
   }
 }
 
@@ -471,14 +479,20 @@ export class MultiDaemonOpencodeClient implements OpencodeClientInterface {
     return [...models];
   }
 
-  async webEntry(): Promise<WebEntry | null> {
-    // First daemon that actually provides an entry wins (a v1 daemon answers
-    // null, which Promise.any would treat as a fulfillment).
-    const results = await Promise.allSettled(this.clients.map((c) => c.webEntry()));
-    for (const r of results) {
-      if (r.status === "fulfilled" && r.value) return r.value;
+  async sendPrompt(sessionId: string, text: string): Promise<SendPromptResult> {
+    // A send is a write — never fan it out to every daemon (double-send risk).
+    // Try each in turn; a 404 (session lives elsewhere / daemon isn't v2) moves
+    // to the next, any other error stops the chain so we don't resend.
+    let lastErr: unknown = null;
+    for (const c of this.clients) {
+      try {
+        return await c.sendPrompt(sessionId, text);
+      } catch (e) {
+        lastErr = e;
+        if (!(e instanceof OpencodeError && e.status === 404)) break;
+      }
     }
-    return null;
+    throw lastErr instanceof OpencodeError ? lastErr : new OpencodeError("sendPrompt failed", 502);
   }
 }
 

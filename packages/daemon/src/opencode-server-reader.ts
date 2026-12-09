@@ -88,6 +88,40 @@ export class ServerOpencodeReader {
     return JSON.stringify(exp, null, 2);
   }
 
+  // Send a user message into a live session. The opencode2 server defaults to
+  // delivery="steer" (delivered even mid-work) and starts/resumes the agent, so
+  // the conversation reacts in real time; the web side picks up the reply via
+  // its existing /api/sessions/:id/since poll. Throws OpencodeReaderError on
+  // any failure — unlike getJson, a silent send failure would be worse than a
+  // visible one, so callers get the HTTP status + the server's message back.
+  async sendPrompt(sessionId: string, text: string): Promise<{ id: string; sessionID: string }> {
+    const trimmed = text.trim();
+    if (!trimmed) throw new OpencodeReaderError("empty prompt", 400);
+    let res: Response;
+    try {
+      res = await fetch(`${this.serverUrl}/api/session/${encodeURIComponent(sessionId)}/prompt`, {
+        method: "POST",
+        headers: { ...this.authHeader(), "Content-Type": "application/json" },
+        body: JSON.stringify({ text }),
+        signal: AbortSignal.timeout(30_000),
+      });
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      log.warn(`server-reader: prompt POST ${sessionId} failed: ${msg}`);
+      throw new OpencodeReaderError("opencode2 server unreachable", 502);
+    }
+    const body = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+    if (!res.ok) {
+      const detail = body && typeof body.message === "string" && body.message ? `: ${body.message}` : "";
+      throw new OpencodeReaderError(`opencode2 prompt failed (HTTP ${res.status})${detail}`, res.status);
+    }
+    const data = body && typeof body.data === "object" && body.data !== null ? (body.data as Record<string, unknown>) : null;
+    return {
+      id: data && typeof data.id === "string" ? data.id : "",
+      sessionID: data && typeof data.sessionID === "string" ? data.sessionID : sessionId,
+    };
+  }
+
   private async getSession(id: string): Promise<Record<string, unknown> | null> {
     const body = await this.getJson(`/api/session/${encodeURIComponent(id)}`);
     const data = body && typeof body === "object" ? (body as Record<string, unknown>).data : null;
