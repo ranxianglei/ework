@@ -134,14 +134,19 @@ export class ServerOpencodeReader {
     const out: unknown[] = [];
     let cursor: string | null = null;
     for (;;) {
-      const qs = new URLSearchParams({ limit: String(EXPORT_PAGE_LIMIT), order: "asc" });
+      // The cursor already encodes order+direction; combining it with `order`
+      // makes the server reject the page (InvalidCursorError → 400).
+      const qs = new URLSearchParams({ limit: String(EXPORT_PAGE_LIMIT) });
       if (cursor) qs.set("cursor", cursor);
+      else qs.set("order", "asc");
       const body = await this.getJson(`/api/session/${encodeURIComponent(sessionId)}/message?${qs.toString()}`);
       const rows = Array.isArray(body?.data) ? (body.data as unknown[]) : [];
       for (const m of rows) {
         const mapped = this.mapMessage(m);
         if (mapped) out.push(mapped);
       }
+      // Short page = last page; saves one doomed follow-up request.
+      if (rows.length < EXPORT_PAGE_LIMIT) break;
       const next = body?.cursor && typeof body.cursor === "object" ? (body.cursor as Record<string, unknown>).next : undefined;
       if (typeof next !== "string" || !next) break;
       cursor = next;
