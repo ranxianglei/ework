@@ -73,9 +73,9 @@ function sessionRow(s: SessionListItem): string {
 </a>`;
 }
 
-export async function buildSessionView(client: OpencodeClientInterface, id: string, desc: boolean, collapseLines: number, limit = 30, all = false): Promise<{ html: string }> {
+export async function buildSessionView(client: OpencodeClientInterface, id: string, desc: boolean, collapseLines: number, limit = 30, all = false, ocProxy = false): Promise<{ html: string }> {
   const data = await client.exportSession(id);
-  return buildSessionViewFromData(data, { desc, collapseLines, limit, all });
+  return buildSessionViewFromData(data, { desc, collapseLines, limit, all, ocProxy });
 }
 
 export interface SessionViewOpts {
@@ -83,12 +83,14 @@ export interface SessionViewOpts {
   collapseLines: number;
   limit: number;
   all?: boolean;
+  /** True when the opencode v2 web UI is reverse-proxied under /oc (button shows). */
+  ocProxy?: boolean;
 }
 
 // Renders any SessionExport — opencode exports and pi-converted transcripts
 // share this path so both viewers stay feature-identical.
 export function buildSessionViewFromData(data: SessionExport, opts: SessionViewOpts): { html: string } {
-  const { desc, collapseLines, limit, all = false } = opts;
+  const { desc, collapseLines, limit, all = false, ocProxy = false } = opts;
   const info = data.info;
   const title = info.title || info.id;
   const created = info.time.created ? relTimeMs(info.time.created) : "";
@@ -127,6 +129,10 @@ export function buildSessionViewFromData(data: SessionExport, opts: SessionViewO
   // Live chat composer: only opencode2 (v2) sessions can receive prompts —
   // the daemon forwards them to the opencode server. v1/pi sessions stay read-only.
   const canChat = info.version === "2";
+  // "Open in OpenCode" deep-link button: only for v2 sessions when the v2 web
+  // UI is reverse-proxied under /oc. The real href (with the per-origin
+  // serverKey) is filled in by /static/session.js; href="/oc/" is the fallback.
+  const showOc = canChat && ocProxy;
 
   const html = `<!doctype html>
 <html lang="zh"><head><meta charset="utf-8">
@@ -240,6 +246,7 @@ export function buildSessionViewFromData(data: SessionExport, opts: SessionViewO
   <a href="/" style="color:var(--header-text)">🏠</a><span style="opacity:.5">/</span>
   <a href="/sessions" style="color:var(--header-text)">会话</a><span style="opacity:.5">/</span>
   <span style="opacity:.85">${escapeHtml(title)}</span>
+  ${showOc ? `<a class="oc-open" data-sid="${escapeAttr(info.id)}" href="/oc/" title="在 OpenCode 完整界面打开此对话(实时交互,一次直达)" style="margin-left:auto;color:var(--header-text);text-decoration:none;padding:.18rem .65rem;border:1px solid rgba(255,255,255,.4);border-radius:6px;white-space:nowrap">🌐 OpenCode</a>` : ""}
 </header>
 <div class="meta-bar">
   <h1>${escapeHtml(title)}</h1>

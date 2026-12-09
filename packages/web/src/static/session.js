@@ -435,3 +435,23 @@
     }
   }
 })();
+
+// "Open in OpenCode" deep-link: fill the button href with the per-origin
+// serverKey so ONE click lands directly in the conversation (no copy/paste,
+// no separate port). serverKey = base64url(location.origin + "/oc"), exactly
+// matching the SPA's Key.make (encode chunk: btoa + '+'→'-' '/'→'_' strip '=').
+// The SPA is reverse-proxied by e-work at /oc with its API base rewritten to
+// /oc (q9), so the connected server URL is location.origin + "/oc".
+(() => {
+  const links = document.querySelectorAll("a.oc-open[data-sid]");
+  if (!links.length) return;
+  let key = "";
+  try {
+    key = btoa(location.origin + "/oc").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  } catch { return; }
+  if (!key) return;
+  links.forEach((a) => {
+    const sid = a.getAttribute("data-sid");
+    if (sid) a.setAttribute("href", `/oc/server/${key}/session/${encodeURIComponent(sid)}`);
+  });
+})();

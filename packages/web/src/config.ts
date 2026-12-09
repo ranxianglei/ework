@@ -72,6 +72,15 @@ export const configSchema = z.object({
   // which the web cannot (and should not) read with v1 SQL. Example:
   // WORK_OPENCODE_READER_URL=http://127.0.0.1:3101
   opencodeReaderUrl: z.string().default(""),
+  // Reverse-proxy the full opencode v2 web UI under e-work's own port + auth, so
+  // users get the real OpenCode UI (live chat, file tree, session history) with
+  // NO separate port and NO separate credential. The v2 server password is
+  // injected server-side by the proxy; the browser never sees it. Empty URL or
+  // password = proxy disabled (button hidden, /oc returns 404).
+  // WORK_OPENCODE_SERVER_URL=http://127.0.0.1:49375  (the opencode2 v2 server)
+  // WORK_OPENCODE_SERVER_PASSWORD=<service.json "password">
+  opencodeServerUrl: z.string().default(""),
+  opencodeServerPassword: z.string().default(""),
   contextBudget: z.coerce.number().int().positive().default(200000),
   collapseLines: z.coerce.number().int().positive().default(16),
   fileRoots: z
@@ -190,6 +199,8 @@ export async function loadConfig(): Promise<Config> {
     opencodeBin: process.env.WORK_OPENCODE_BIN,
     opencodeDbPath: process.env.WORK_OPENCODE_DB,
     opencodeReaderUrl: process.env.WORK_OPENCODE_READER_URL,
+    opencodeServerUrl: process.env.WORK_OPENCODE_SERVER_URL,
+    opencodeServerPassword: process.env.WORK_OPENCODE_SERVER_PASSWORD,
     contextBudget: db.contextBudget ?? process.env.WORK_CONTEXT_BUDGET,
     collapseLines: db.collapseLines ?? process.env.WORK_COLLAPSE_LINES,
     fileRoots: db.fileRoots ?? process.env.WORK_FILE_ROOTS,

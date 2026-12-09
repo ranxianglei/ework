@@ -517,6 +517,101 @@ function chunkTextTTS(text: string, max = 120): string[] {
   return out;
 }
 
+// ---------------------------------------------------------------------------
+// opencode v2 web UI reverse proxy.
+//
+// Serves the FULL opencode v2 web UI under e-work's own port, behind e-work
+// auth, with the v2 server credential injected server-side (the browser never
+// sees the password). This replaces the old "separate port + separate pair
+// credential" design that broke e-work's auth boundary and required a copy the
+// URL + paste flow (two hops). Now: one click on the session page lands
+// directly in the right conversation.
+//
+// Layout (the v2 SPA is served at the /oc sub-path):
+//   /oc, /oc/<spa-route>          -> upstream "/" (the SPA shell; client router)
+//   /oc/api/*, /oc/auth/*         -> upstream /api/*, /auth/*  (auth injected)
+//   /_assets/*, /icons/*, /assets/*, /site.webmanifest, /social-share.png
+//                                  -> upstream same path (static assets; the
+//                                     bundler references these root-absolute,
+//                                     so they stay at root — no e-work conflict,
+//                                     e-work uses /static/)
+//   /sw.js                        -> deliberately NOT proxied (404) so the
+//                                     service worker can't claim scope "/" over
+//                                     e-work's origin.
+//
+// The SPA's router + API base is the minified var `q9` (default "" = root). We
+// rewrite its initializer `q9=<fn>(`/`)` -> `q9=`/oc`` in the main JS bundle so
+// everything (routes + API) lives under /oc.
+// ---------------------------------------------------------------------------
+const OC_Q9_RE = /q9=[A-Za-z0-9_$]+\(`\/`\)/g;
+const OC_ASSET_RE = /^\/(?:_assets|icons|assets)\//;
+const OC_ROOT_FILES = new Set(["/site.webmanifest", "/social-share.png"]);
+
+function ocProxyEnabled(cfg: Config): boolean {
+  return !!cfg.opencodeServerUrl && !!cfg.opencodeServerPassword;
+}
+
+async function proxyOpencode(req: Request, url: URL, cfg: Config): Promise<Response> {
+  const base = cfg.opencodeServerUrl.replace(/\/+$/, "");
+  const auth = `Basic ${btoa(`opencode:${cfg.opencodeServerPassword}`)}`;
+  const p = url.pathname;
+
+  // Map an e-work path to the upstream path.
+  let upPath: string;
+  if (p === "/oc") upPath = "/";
+  else if (p.startsWith("/oc/")) {
+    const rest = p.slice(4); // after "/oc"
+    upPath = rest.startsWith("api/") || rest.startsWith("auth/") ? `/${rest}` : "/";
+  } else upPath = p; // root static assets
+
+  const headers = new Headers();
+  headers.set("authorization", auth);
+  headers.set("accept-encoding", "identity"); // we may rewrite HTML/JS bodies
+  const ct = req.headers.get("content-type");
+  if (ct) headers.set("content-type", ct);
+  const cookie = req.headers.get("cookie");
+  if (cookie) headers.set("cookie", cookie);
+
+  let upRes: Response;
+  try {
+    upRes = await fetch(base + upPath + url.search, {
+      method: req.method,
+      headers,
+      body: req.method === "GET" || req.method === "HEAD" ? undefined : await req.arrayBuffer(),
+    });
+  } catch (e) {
+    return json({ error: `opencode server unreachable: ${errMsg(e)}` }, 502);
+  }
+
+  const upCt = upRes.headers.get("content-type") || "";
+  // Only HTML + JS can contain the q9 base; everything else (API JSON, the SSE
+  // /api/event stream, CSS, images) is passed through UNBUFFERED — buffering the
+  // SSE stream would hang forever.
+  const rewritable = upCt.includes("text/html") || upCt.includes("javascript") || p.endsWith(".js");
+
+  const outHeaders = new Headers();
+  upRes.headers.forEach((v, k) => {
+    const lk = k.toLowerCase();
+    if (lk === "content-encoding" || lk === "content-length" || lk === "transfer-encoding") return;
+    outHeaders.set(k, v);
+  });
+
+  if (rewritable) {
+    const text = await upRes.text();
+    const rewritten = text.replace(OC_Q9_RE, "q9=`/oc`");
+    return new Response(rewritten, {
+      status: upRes.status,
+      statusText: upRes.statusText,
+      headers: outHeaders,
+    });
+  }
+  return new Response(upRes.body, {
+    status: upRes.status,
+    statusText: upRes.statusText,
+    headers: outHeaders,
+  });
+}
+
 async function handle(req: Request, url: URL, ip: string, ctx: { authed: boolean; user: UserRow | null }): Promise<Response> {
   if (url.pathname === "/static/app.js") return staticAsset("app.js", "text/javascript; charset=utf-8", req);
   if (url.pathname === "/static/db-wizard.js") return staticAsset("db-wizard.js", "text/javascript; charset=utf-8", req);
@@ -617,6 +712,20 @@ async function handle(req: Request, url: URL, ip: string, ctx: { authed: boolean
 
   if (url.pathname.startsWith("/api/") && ctx.user?.kind !== "bot" && !rateLimit(`api:${ip}`, 60, 1)) {
     return json({ error: "rate limited" }, 429);
+  }
+
+  // --- opencode v2 web UI reverse proxy (under e-work auth) ---
+  // /oc/* serves the SPA shell + API; the root asset paths below serve the
+  // SPA's static bundles (referenced root-absolute by the bundler). Both are
+  // behind e-work auth: the SPA's same-origin fetches carry the session cookie,
+  // and the v2 server password is injected server-side (never reaches browser).
+  if (ocProxyEnabled(cfg)) {
+    if (url.pathname === "/oc" || url.pathname.startsWith("/oc/")) {
+      return proxyOpencode(req, url, cfg);
+    }
+    if (OC_ASSET_RE.test(url.pathname) || OC_ROOT_FILES.has(url.pathname)) {
+      return proxyOpencode(req, url, cfg);
+    }
   }
 
   // Gitea-compatible REST shim (/api/v1/*). Must be checked BEFORE the legacy
@@ -951,7 +1060,7 @@ async function handle(req: Request, url: URL, ip: string, ctx: { authed: boolean
         if (!d.endpoint) continue;
         try {
           const c = new RemoteOpencodeClient(d.endpoint);
-          const { html: body } = await buildSessionView(c, sid, desc, cfg.collapseLines, limit, all);
+          const { html: body } = await buildSessionView(c, sid, desc, cfg.collapseLines, limit, all, ocProxyEnabled(cfg));
           return html(body);
         } catch { /* daemon does not hold this session — try next */ }
       }
@@ -970,7 +1079,7 @@ async function handle(req: Request, url: URL, ip: string, ctx: { authed: boolean
         if (ep) {
           const client = new RemoteOpencodeClient(ep);
           try {
-            const { html: body } = await buildSessionView(client, sid, desc, cfg.collapseLines, limit, all);
+            const { html: body } = await buildSessionView(client, sid, desc, cfg.collapseLines, limit, all, ocProxyEnabled(cfg));
             return html(body);
           } catch (e) {
             const status = e instanceof OpencodeError ? e.status : 500;
@@ -999,7 +1108,7 @@ async function handle(req: Request, url: URL, ip: string, ctx: { authed: boolean
     }
     const client = daemonEp ? new RemoteOpencodeClient(daemonEp) : opencode;
     try {
-      const { html: body } = await buildSessionView(client, sid, desc, cfg.collapseLines, limit, all);
+      const { html: body } = await buildSessionView(client, sid, desc, cfg.collapseLines, limit, all, ocProxyEnabled(cfg));
       return html(body);
     } catch (e) {
       const status = e instanceof OpencodeError ? e.status : 500;
