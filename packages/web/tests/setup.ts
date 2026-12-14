@@ -15,6 +15,21 @@ process.env.WORK_DB_PATH = `${tmpdir()}/ework-test-${process.pid}-${randomUUID()
 for (const suffix of ["", "-wal", "-shm"]) {
   try { unlinkSync(`${process.env.WORK_DB_PATH}${suffix}`); } catch {}
 }
+// Defense-in-depth, mirroring packages/daemon/tests/env-isolation.ts (incident
+// ranxianglei/ework#7 / bc#853): the host shell may export WORK_DB_DRIVER=mysql
+// plus WORK_DB_HOST/PORT/USER/PASSWORD/NAME and WORK_DB_PREFIX pointing at a
+// LIVE engine DB. src/db picks its driver from WORK_DB_DRIVER at module-import
+// time, so without pinning it here an inherited `bun test` applies
+// schema-mysql.sql to the PRODUCTION database (seen 2026-12-15: web tests
+// created orphaned eworkd_users/eworkd_projects in the daemon's MySQL before
+// failing on a missing project_id column). Force the throwaway sqlite driver
+// and scrub the mysql target vars so web tests are hermetic whatever env the
+// invoking shell carries.
+process.env.WORK_DB_DRIVER = "sqlite";
+delete process.env.WORK_DB_PREFIX;
+for (const k of ["WORK_DB_HOST", "WORK_DB_PORT", "WORK_DB_USER", "WORK_DB_PASSWORD", "WORK_DB_NAME"]) {
+  delete process.env[k];
+}
 process.env.WORK_TOKEN ??= "ci-test-token-0123456789";
 process.env.WORK_COOKIE_SECRET ??= "ci-test-cookie-secret-0123";
 process.env.WORK_AUTOWIRE_ACTIVE = "false";
