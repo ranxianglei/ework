@@ -39,6 +39,11 @@ import {
   type UserRow,
   updateCommentModel,
   getLastCommentByAuthor,
+  listLabels,
+  listLabelsForIssue,
+  createLabel,
+  setIssueLabel,
+  type LabelRow,
 } from "./store";
 import {
   buildUser,
@@ -47,6 +52,8 @@ import {
   buildRepository,
   emitIssueEvent,
   emitCommentEvent,
+  toPayloadLabels,
+  toPayloadLabelsBatch,
 } from "./webhooks";
 
 const DUPLICATE_REPLY_WINDOW_MS = 3 * 60_000;
@@ -72,7 +79,15 @@ const ROUTES = {
   commentShow: /^\/api\/v1\/repos\/([A-Za-z0-9._-]+)\/([A-Za-z0-9._-]+)\/issues\/comments\/(\d+)$/,
   commentReactions: /^\/api\/v1\/repos\/([A-Za-z0-9._-]+)\/([A-Za-z0-9._-]+)\/issues\/comments\/(\d+)\/reactions$/,
   commentModel: /^\/api\/v1\/repos\/([A-Za-z0-9._-]+)\/([A-Za-z0-9._-]+)\/issues\/comments\/(\d+)\/model$/,
+  // Labels: repo-level list/create + per-issue list/add. Both are $-anchored,
+  // so they cannot collide with repoShow/issueShow/issueComments.
+  repoLabels: /^\/api\/v1\/repos\/([A-Za-z0-9._-]+)\/([A-Za-z0-9._-]+)\/labels$/,
+  issueLabels: /^\/api\/v1\/repos\/([A-Za-z0-9._-]+)\/([A-Za-z0-9._-]+)\/issues\/(\d+)\/labels$/,
 } as const;
+
+// Default color for labels auto-created on add (ADD-only pickup labeling has
+// no "pick a color" step). Matches the fleet's add-label.sh default.
+const DEFAULT_LABEL_COLOR = "#d9a521";
 
 export interface GiteaApiResult {
   status: number;
@@ -170,12 +185,14 @@ export async function handleGiteaApi(
     const page = Number.isFinite(pageRaw) && pageRaw >= 1 ? Math.floor(pageRaw) : 1;
     try {
       const rows = await listAllIssues({ q, state, limit, offset: (page - 1) * limit, viewerLogin: user.login, viewerIsAdmin: caller.is_admin === 1 && user.is_admin === 1 });
+      // One batched join covers labels for every row (no N+1).
+      const labelMap = await toPayloadLabelsBatch(rows.map((r) => r.id));
       const body = [];
       for (const row of rows) {
         const project = await getProject(row.project_owner, row.project_name);
         if (!project) continue;
         body.push({
-          ...buildIssuePayload(row, project, row.comment_count ?? 0, origin),
+          ...buildIssuePayload(row, project, row.comment_count ?? 0, origin, undefined, labelMap.get(row.id) ?? []),
           repository: buildRepository(project, origin),
         });
       }
@@ -237,7 +254,7 @@ export async function handleGiteaApi(
 
       if (req.method === "GET") {
         if (!(await canReadProject(project.id, user))) return giteaError(404, "repository not found");
-        return { status: 200, body: buildIssuePayload(issue, project, await countComments(issue.id), origin) };
+        return { status: 200, body: buildIssuePayload(issue, project, await countComments(issue.id), origin, undefined, await toPayloadLabels(issue.id)) };
       }
       if (req.method === "PATCH") {
         if (!(await canWriteProject(project.id, user))) return giteaError(403, "requires writer role");
@@ -257,7 +274,7 @@ export async function handleGiteaApi(
         } else if (before === "closed" && after.state === "open") {
           void emitIssueEvent(project.id, after.id, "reopened", origin);
         }
-        return { status: 200, body: buildIssuePayload(after, project, await countComments(after.id), origin) };
+        return { status: 200, body: buildIssuePayload(after, project, await countComments(after.id), origin, undefined, await toPayloadLabels(after.id)) };
       }
       return giteaError(405, `method ${req.method} not allowed`);
     } catch (e) {
@@ -441,7 +458,108 @@ export async function handleGiteaApi(
     }
   }
 
+  // ─── Labels (Gitea shim) ─────────────────────────────────────────────
+  // Repo level: GET list, POST create. Issue level: GET list, PUT add.
+  //
+  // PUT issue labels is ADD-ONLY by design (owner policy 2026-11-17,
+  // "label on pickup"): it attaches the referenced labels and never detaches
+  // existing ones nor reorders. There is deliberately no detach/delete route
+  // here — label removal stays out of the pickup-labeling flow. Exclusive
+  // labels (e.g. scope/*) still evict same-scope siblings inside the store's
+  // setIssueLabel, matching the native API.
+  m = path.match(ROUTES.repoLabels);
+  if (m) {
+    const [, owner, repo] = m;
+    if (!(owner && repo)) return giteaError(404, "not found");
+    try {
+      const project = await getProject(owner, repo);
+      if (!project) return giteaError(404, "repository not found");
+      if (!(await canReadProject(project.id, user))) return giteaError(404, "repository not found");
+      if (req.method === "GET") {
+        return { status: 200, body: (await listLabels(project.id)).map(toGiteaLabel) };
+      }
+      if (req.method === "POST") {
+        if (!(await canWriteProject(project.id, user))) return giteaError(403, "requires writer role");
+        const body = await readJson(req);
+        const name = asString(body.name)?.trim();
+        if (!name) return giteaError(400, "name required");
+        const color = asString(body.color)?.trim() || DEFAULT_LABEL_COLOR;
+        const description = asString(body.description) ?? "";
+        const created = await createLabel(project.id, { name, color, description });
+        return { status: 201, body: toGiteaLabel(created) };
+      }
+      return giteaError(405, `method ${req.method} not allowed`);
+    } catch (e) {
+      return giteaError(e instanceof StoreError ? e.status : 500, e instanceof Error ? e.message : "error");
+    }
+  }
+
+  m = path.match(ROUTES.issueLabels);
+  if (m) {
+    const [, owner, repo, numStr] = m;
+    if (!(owner && repo && numStr)) return giteaError(404, "not found");
+    try {
+      const project = await getProject(owner, repo);
+      if (!project) return giteaError(404, "repository not found");
+      if (!(await canReadProject(project.id, user))) return giteaError(404, "repository not found");
+      const issue = await getIssue(project.id, Number(numStr));
+      if (!issue) return giteaError(404, "issue not found");
+      if (req.method === "GET") {
+        return { status: 200, body: (await listLabelsForIssue(issue.id)).map(toGiteaLabel) };
+      }
+      if (req.method === "PUT") {
+        if (!(await canWriteProject(project.id, user))) return giteaError(403, "requires writer role");
+        const body = await readJson(req);
+        // Accept the Gitea-native bare-array body (["p2","p3"]) as well as a
+        // {labels:[...]} wrapper, so native Gitea clients and add-label.sh both
+        // work; anything else is treated as empty (a safe no-op).
+        const raw = Array.isArray(body) ? body : Array.isArray(body?.labels) ? body.labels : [];
+        if (raw.length > 0) {
+          const all = await listLabels(project.id, true);
+          const byName = new Map(all.map((l) => [l.name, l]));
+          const byId = new Map(all.map((l) => [l.id, l]));
+          for (const entry of raw) {
+            let label: LabelRow | undefined;
+            if (typeof entry === "number" && Number.isInteger(entry) && entry > 0) {
+              // Gitea clients may reference labels by id.
+              label = byId.get(entry);
+              if (!label) throw new StoreError(404, `label ${entry} not found`);
+            } else {
+              const name = asString(entry)?.trim();
+              if (!name) throw new StoreError(400, "labels entries must be name strings or id integers");
+              label = byName.get(name);
+              if (!label) {
+                try {
+                  label = await createLabel(project.id, { name, color: DEFAULT_LABEL_COLOR });
+                } catch (e2) {
+                  if (e2 instanceof StoreError) throw e2; // invalid name/color → 4xx
+                  // Lost a concurrent-create race on UNIQUE(project_id, name):
+                  // re-read; if still absent, surface the original error.
+                  const raced = (await listLabels(project.id, true)).find((l) => l.name === name);
+                  if (!raced) throw e2;
+                  label = raced;
+                }
+                byName.set(name, label);
+              }
+            }
+            await setIssueLabel(issue.id, label.id, true);
+          }
+        }
+        return { status: 200, body: (await listLabelsForIssue(issue.id)).map(toGiteaLabel) };
+      }
+      return giteaError(405, `method ${req.method} not allowed`);
+    } catch (e) {
+      return giteaError(e instanceof StoreError ? e.status : 500, e instanceof Error ? e.message : "error");
+    }
+  }
+
   return giteaError(404, "endpoint not implemented in ework shim");
+}
+
+// Gitea label wire shape. Color keeps ework's leading "#" (same as the
+// webhook PayloadLabel) — this shim's consumers are ework's own tooling.
+function toGiteaLabel(l: LabelRow): { id: number; name: string; color: string; description: string } {
+  return { id: l.id, name: l.name, color: l.color, description: l.description };
 }
 
 // Gitea returns a per-user list, not the aggregated counts ework's store

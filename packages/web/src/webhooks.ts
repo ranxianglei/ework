@@ -27,6 +27,7 @@ import {
   ensureUser,
   resolveModel,
   listLabelsForIssue,
+  listLabelsForIssues,
   getUserByLogin,
   markIssueAnnounced,
   type UserRow,
@@ -251,7 +252,7 @@ interface PayloadUser {
   is_active?: boolean;
 }
 
-interface PayloadLabel {
+export interface PayloadLabel {
   id: number;
   name: string;
   color: string;
@@ -444,6 +445,18 @@ function buildRepository(
 async function toPayloadLabels(issueId: number): Promise<PayloadLabel[]> {
   const rows = await listLabelsForIssue(issueId);
   return rows.map((l) => ({ id: l.id, name: l.name, color: l.color, description: l.description }));
+}
+
+// Batch variant for list endpoints (REST shim search) so N issues cost one
+// join instead of N queries. Same shape as toPayloadLabels per issue.
+async function toPayloadLabelsBatch(issueIds: number[]): Promise<Map<number, PayloadLabel[]>> {
+  const result = new Map<number, PayloadLabel[]>();
+  if (issueIds.length === 0) return result;
+  const rows = await listLabelsForIssues(issueIds);
+  for (const [issueId, labels] of rows) {
+    result.set(issueId, labels.map((l) => ({ id: l.id, name: l.name, color: l.color, description: l.description })));
+  }
+  return result;
 }
 
 function buildIssue(
@@ -1137,4 +1150,6 @@ export {
   buildRepository,
   buildIssue as buildIssuePayload,
   buildComment as buildCommentPayload,
+  toPayloadLabels,
+  toPayloadLabelsBatch,
 };
